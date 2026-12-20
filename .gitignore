@@ -1,0 +1,9 @@
+node_modules/
+.task-archive-profile/
+archives/
+*.mht
+*.mhtml
+.env
+.env.*
+!.env.example
+.DS_Store
