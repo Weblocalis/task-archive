@@ -10,7 +10,10 @@
   "scripts": {
     "start": "node src/cli.js",
     "schedule": "node src/scheduler.js",
-    "test": "node --test"
+    "test": "node --test",
+    "cloud:dev": "npx wrangler dev",
+    "cloud:deploy": "npx wrangler deploy",
+    "cloud:migrate": "npx wrangler d1 migrations apply mission-radar --remote"
   },
   "dependencies": {
     "playwright": "^1.57.0"
