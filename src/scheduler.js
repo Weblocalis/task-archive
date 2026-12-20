@@ -119,8 +119,17 @@ async function main() {
   }
 
   if (MODE_ONCE) {
-    const result = await collectPortalMissions(config, { trigger: "manual-once" });
+    const trigger = process.env.COLLECT_TRIGGER || "manual-once";
+    const result = await collectPortalMissions(config, { trigger });
     printSummary(result);
+    if (config.ingestUrl) {
+      if (result.ingestStatus?.error) {
+        throw new Error(`Ingestion échouée : ${result.ingestStatus.error}`);
+      }
+      if (result.ingestStatus?.skipped && result.ingestStatus?.reason === "no-ingest-token") {
+        throw new Error("Ingestion impossible : INGEST_TOKEN manquant alors que INGEST_URL est défini.");
+      }
+    }
     return;
   }
 

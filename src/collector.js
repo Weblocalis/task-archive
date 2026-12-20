@@ -20,6 +20,7 @@ export const DEFAULT_CONFIG = {
   saveBoardMht: true,
   saveTaskMht: true,
   headless: true,
+  ephemeralContext: false,
   ingestUrl: "",
   scoring: {
     costPerKmEUR: 0.35,
@@ -44,6 +45,11 @@ export function safeFilename(value) {
 function parseBoolEnv(value, fallback) {
   if (value === undefined || value === "") return fallback;
   return ["1", "true", "yes", "on"].includes(String(value).trim().toLowerCase());
+}
+
+function isTaskDetailUrl(rawUrl) {
+  const lower = String(rawUrl || "").toLowerCase();
+  return lower.includes("task_page") || lower.includes("taskid=");
 }
 
 export async function saveConfig(config) {
@@ -79,6 +85,7 @@ export async function loadCollectorConfig() {
   merged.saveBoardMht = parseBoolEnv(process.env.SAVE_BOARD_MHT, merged.saveBoardMht);
   merged.saveTaskMht = parseBoolEnv(process.env.SAVE_TASK_MHT, merged.saveTaskMht);
   merged.headless = parseBoolEnv(process.env.HEADLESS, merged.headless);
+  merged.ephemeralContext = parseBoolEnv(process.env.EPHEMERAL_CONTEXT, merged.ephemeralContext);
 
   return { config: merged, hasFileConfig: Boolean(fileConfig) };
 }
@@ -172,6 +179,11 @@ export async function waitForMissionBoard(page, timeoutMs = 15000) {
 export async function tryEmailOnlyLogin(page, email, targetBoardUrl) {
   if (!email) return { attempted: false, reason: "no-email-configured" };
 
+  // Safety guard: never submit forms on a task detail page.
+  if (isTaskDetailUrl(page.url())) {
+    return { attempted: false, reason: "blocked-on-task-page" };
+  }
+
   // Avoid submitting anything if a password field is present.
   const passwordCount = await page.locator('input[type="password"]:visible').count();
   if (passwordCount > 0) {
@@ -182,25 +194,27 @@ export async function tryEmailOnlyLogin(page, email, targetBoardUrl) {
     'input[type="email"]:visible, input[name*="email" i]:visible, input[id*="email" i]:visible, input[placeholder*="email" i]:visible, input[placeholder*="mail" i]:visible'
   ).first();
 
-  if ((await emailLocator.count()) === 0) {
+  try {
+    await emailLocator.waitFor({ state: "visible", timeout: 6000 });
+  } catch {
     return { attempted: false, reason: "no-email-field" };
   }
 
   await emailLocator.fill(email);
 
-  const submitBtn = page.locator(
-    'button[type="submit"]:visible, input[type="submit"]:visible, button:visible'
-  ).filter({ hasText: /contin|connex|login|sign\s*in|enter|valider|submit|suiv|next|ok|acc[eé]der/i }).first();
+  const labelPattern = /contin|connex|login|sign\s*in|enter|valider|submit|suiv|next|ok|acc[eé]der/i;
+  const buttonSubmit = page.locator('button:visible, [role="button"]:visible').filter({ hasText: labelPattern }).first();
+  const inputSubmit = page.locator('input[type="submit"]:visible').first();
+  const anySubmit = page.locator('button[type="submit"]:visible').first();
 
-  if ((await submitBtn.count()) > 0) {
-    await submitBtn.click();
+  if ((await buttonSubmit.count()) > 0) {
+    await buttonSubmit.click();
+  } else if ((await inputSubmit.count()) > 0) {
+    await inputSubmit.click();
+  } else if ((await anySubmit.count()) > 0) {
+    await anySubmit.click();
   } else {
-    const fallbackBtn = page.locator('button[type="submit"]:visible, input[type="submit"]:visible').first();
-    if ((await fallbackBtn.count()) > 0) {
-      await fallbackBtn.click();
-    } else {
-      await emailLocator.press("Enter");
-    }
+    await emailLocator.press("Enter");
   }
 
   try {
@@ -210,16 +224,15 @@ export async function tryEmailOnlyLogin(page, email, targetBoardUrl) {
   }
   await page.waitForTimeout(1500);
 
-  if (targetBoardUrl && !page.url().includes("/board")) {
-    const onBoard = await waitForMissionBoard(page, 6000);
-    if (!onBoard) {
-      await page.goto(targetBoardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-      try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-      await page.waitForTimeout(1200);
-    }
+  let boardVisible = await waitForMissionBoard(page, 8000);
+  if (!boardVisible && targetBoardUrl && !page.url().includes("/board")) {
+    await page.goto(targetBoardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
+    await page.waitForTimeout(1200);
+    boardVisible = await waitForMissionBoard(page, 10000);
   }
 
-  return { attempted: true };
+  return { attempted: true, authenticated: boardVisible, reason: boardVisible ? "ok" : "board-not-visible-after-login" };
 }
 
 export async function captureMhtml(context, page, targetPath) {
@@ -260,6 +273,30 @@ export async function pushToIngestApi(ingestUrl, ingestToken, trigger, missions)
   }
 }
 
+async function openBrowserContext(headless, ephemeral) {
+  if (ephemeral) {
+    const browser = await chromium.launch({ headless });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    return {
+      context,
+      close: async () => {
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+      }
+    };
+  }
+  const context = await chromium.launchPersistentContext(PROFILE_PATH, {
+    headless,
+    viewport: { width: 1440, height: 900 }
+  });
+  return {
+    context,
+    close: async () => {
+      await context.close().catch(() => {});
+    }
+  };
+}
+
 export async function collectPortalMissions(config, options = {}) {
   if (collectionInProgress) {
     const err = new Error("Une collecte est déjà en cours.");
@@ -268,10 +305,11 @@ export async function collectPortalMissions(config, options = {}) {
   }
   collectionInProgress = true;
 
-  const trigger = options.trigger || "scheduled";
+  const trigger = options.trigger || process.env.COLLECT_TRIGGER || "scheduled";
   const saveBoardMht = options.saveBoardMht ?? config.saveBoardMht ?? true;
   const saveTaskMht = options.saveTaskMht ?? config.saveTaskMht ?? false;
   const headless = options.headless ?? config.headless ?? true;
+  const ephemeral = options.ephemeralContext ?? config.ephemeralContext ?? false;
   const ingestToken = options.ingestToken ?? process.env.INGEST_TOKEN ?? "";
   const ingestUrl = options.ingestUrl ?? config.ingestUrl ?? "";
   const boardUrl = config.portalUrl;
@@ -280,27 +318,56 @@ export async function collectPortalMissions(config, options = {}) {
   await mkdir(ARCHIVES_PATH, { recursive: true });
   await mkdir(REPORTS_PATH, { recursive: true });
 
-  const context = await chromium.launchPersistentContext(PROFILE_PATH, {
-    headless,
-    viewport: { width: 1440, height: 900 }
-  });
+  console.log(`[Collecte] Démarrage (${trigger}) — contexte ${ephemeral ? "éphémère (CI)" : "persistant (local)"}`);
+  const { context, close } = await openBrowserContext(headless, ephemeral);
 
   try {
     const page = context.pages()[0] ?? await context.newPage();
-    await page.goto(boardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+
+    console.log(`[Portail] Ouverture de ${boardUrl}`);
+    let boardResponse = null;
+    try {
+      boardResponse = await page.goto(boardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    } catch (error) {
+      console.error(`[Portail] Portail inaccessible : ${error.message}`);
+      throw error;
+    }
+    const statusCode = boardResponse ? boardResponse.status() : null;
+    if (statusCode && statusCode >= 400) {
+      console.error(`[Portail] Portail inaccessible (HTTP ${statusCode})`);
+      throw new Error(`Portail inaccessible (HTTP ${statusCode})`);
+    }
+    console.log(`[Portail] Portail accessible (HTTP ${statusCode ?? "ok"})`);
+
     try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(1500);
 
-    let boardReady = await waitForMissionBoard(page, 5000);
+    let boardReady = await waitForMissionBoard(page, 6000);
+    let authStatus = "not-required";
 
-    if (!boardReady && config.portalEmail) {
-      const loginResult = await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
+    if (boardReady) {
+      console.log("[Auth] Aucune connexion requise (tableau déjà accessible).");
+    } else if (config.portalEmail) {
+      console.log("[Auth] Tableau non visible — tentative d'authentification par e-mail uniquement...");
+      let loginResult = await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
       if (!loginResult.attempted && config.portalWelcomeUrl && page.url() !== config.portalWelcomeUrl) {
+        console.log(`[Portail] Navigation vers la page d'accueil ${config.portalWelcomeUrl}`);
         await page.goto(config.portalWelcomeUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
         try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-        await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
+        await page.waitForTimeout(1500);
+        loginResult = await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
       }
-      boardReady = await waitForMissionBoard(page, 10000);
+      boardReady = Boolean(loginResult.authenticated) || (await waitForMissionBoard(page, 8000));
+      if (boardReady) {
+        authStatus = "authenticated";
+        console.log("[Auth] Authentification réussie (e-mail uniquement).");
+      } else {
+        authStatus = `failed:${loginResult.reason || "unknown"}`;
+        console.error(`[Auth] Authentification non confirmée (${loginResult.reason || "inconnu"}) — URL actuelle : ${page.url()}`);
+      }
+    } else {
+      authStatus = "missing-email";
+      console.warn("[Auth] Tableau non visible et PORTAL_EMAIL non renseigné.");
     }
 
     let boardArchive = null;
@@ -308,6 +375,7 @@ export async function collectPortalMissions(config, options = {}) {
       const boardFile = `board-${stamp}.mht`;
       await captureMhtml(context, page, path.join(ARCHIVES_PATH, boardFile));
       boardArchive = `archives/${boardFile}`;
+      console.log(`[Collecte] Archive tableau enregistrée : ${boardArchive}`);
     }
 
     // Prefer structured OutSystems extraction, falling back to generic card extraction
@@ -318,18 +386,19 @@ export async function collectPortalMissions(config, options = {}) {
     }
 
     if (!missions.length) {
-      throw new Error(
-        boardReady
-          ? "Aucune mission détectée sur la page du portail."
-          : "Accès au tableau des missions non confirmé. Vérifie PORTAL_EMAIL ou ouvre une session avec npm run schedule -- --login."
-      );
+      const msg = boardReady
+        ? "Aucune mission détectée sur la page du portail."
+        : "Accès au tableau des missions non confirmé. Vérifie PORTAL_EMAIL ou l'archive diagnostic MHT.";
+      console.error(`[Collecte] Échec : ${msg}`);
+      throw new Error(msg);
     }
 
     let taskArchivesCreated = 0;
     if (saveTaskMht) {
       for (const mission of missions) {
-        if (!mission.url) continue;
+        if (!mission.url || !isTaskDetailUrl(mission.url)) continue;
         try {
+          // Read-only navigation + MHTML snapshot (no click, no form submission)
           await page.goto(mission.url, { waitUntil: "domcontentloaded", timeout: 60000 });
           try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
           await page.waitForTimeout(800);
@@ -337,10 +406,12 @@ export async function collectPortalMissions(config, options = {}) {
           await captureMhtml(context, page, target);
           taskArchivesCreated += 1;
         } catch (error) {
-          console.error(`Mission ${mission.taskId}: capture MHT échouée — ${error.message}`);
+          console.error(`[Collecte] Mission ${mission.taskId}: capture MHT échouée — ${error.message}`);
         }
       }
     }
+
+    console.log(`[Collecte] Collecte réussie : ${missions.length} mission(s) extraite(s), ${taskArchivesCreated} archive(s) mission MHT.`);
 
     let homeCoords = config.homeCoordinates;
     if (!homeCoords && config.homePostcode) {
@@ -359,6 +430,7 @@ export async function collectPortalMissions(config, options = {}) {
     const report = {
       collectedAt,
       trigger,
+      authStatus,
       boardUrl,
       boardArchive,
       missionCount: missions.length,
@@ -371,17 +443,26 @@ export async function collectPortalMissions(config, options = {}) {
 
     let ingestStatus = { skipped: true, reason: "not-configured" };
     if (options.pushToIngest !== false && ingestUrl) {
-      try {
-        ingestStatus = await pushToIngestApi(ingestUrl, ingestToken, trigger, missions);
-      } catch (err) {
-        ingestStatus = { skipped: false, error: err.message };
-        console.error(`[Ingest] Échec d'envoi vers ${ingestUrl}: ${err.message}`);
+      if (!ingestToken) {
+        ingestStatus = { skipped: true, reason: "no-ingest-token" };
+        console.error(`[Ingestion] Ignorée : INGEST_TOKEN manquant pour ${ingestUrl}`);
+      } else {
+        try {
+          ingestStatus = await pushToIngestApi(ingestUrl, ingestToken, trigger, missions);
+          console.log(`[Ingestion] Ingestion réussie : ${ingestStatus.result?.accepted ?? missions.length} mission(s) acceptée(s) par ${ingestUrl}`);
+        } catch (err) {
+          ingestStatus = { skipped: false, error: err.message };
+          console.error(`[Ingestion] Échec d'envoi vers ${ingestUrl} : ${err.message}`);
+        }
       }
+    } else {
+      console.log("[Ingestion] Ignorée (INGEST_URL non configuré).");
     }
 
     return {
       trigger,
       collectedAt,
+      authStatus,
       boardArchive,
       reportPath: `reports/missions-${stamp}.json`,
       archivesCreated: taskArchivesCreated,
@@ -391,7 +472,7 @@ export async function collectPortalMissions(config, options = {}) {
       ingestStatus
     };
   } finally {
-    await context.close().catch(() => {});
+    await close();
     collectionInProgress = false;
   }
 }

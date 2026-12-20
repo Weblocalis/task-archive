@@ -1,0 +1,132 @@
+name: Mission Radar Collector
+
+on:
+  workflow_dispatch:
+    inputs:
+      save_task_mht:
+        description: "Télécharger aussi le .mht de chaque fiche mission"
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+  schedule:
+    # Déclenche sur les heures UTC couvrant 08:00, 09:00, 10:00, 14:00, 16:00 et 18:00 Europe/Paris (hiver CET UTC+1 et été CEST UTC+2)
+    - cron: "0 6,7,8,9,12,13,14,15,16,17 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mission-radar-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collecte Playwright et ingestion Cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Vérifier le créneau horaire Europe/Paris
+        id: slot
+        env:
+          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,09:00,10:00,14:00,16:00,18:00' }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=workflow_dispatch" >> "$GITHUB_OUTPUT"
+            echo "[Planification] Exécution manuelle autorisée."
+            exit 0
+          fi
+          PARIS_HOUR="$(TZ=Europe/Paris date +%H)"
+          SLOTS="$(printf '%s' "$COLLECTION_SLOTS" | tr -d '[:space:]')"
+          MATCH="$(echo ",$SLOTS," | grep -q ",${PARIS_HOUR}:00," && echo "true" || echo "false")"
+          echo "run=$MATCH" >> "$GITHUB_OUTPUT"
+          echo "paris_hour=$PARIS_HOUR" >> "$GITHUB_OUTPUT"
+          if [ "$MATCH" = "true" ]; then
+            echo "[Planification] Créneau Europe/Paris ${PARIS_HOUR}:00 actif."
+          else
+            echo "[Planification] Heure Europe/Paris ${PARIS_HOUR}:00 hors créneaux ($SLOTS) — exécution ignorée."
+          fi
+
+      - name: Récupérer le dépôt
+        if: steps.slot.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Installer Node.js 22
+        if: steps.slot.outputs.run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Vérifier la présence des secrets requis
+        if: steps.slot.outputs.run == 'true'
+        env:
+          HAS_PORTAL_EMAIL: ${{ secrets.PORTAL_EMAIL != '' }}
+          HAS_INGEST_TOKEN: ${{ secrets.INGEST_TOKEN != '' }}
+        run: |
+          MISSING=0
+          if [ "$HAS_PORTAL_EMAIL" != "true" ]; then
+            echo "::error::Secret GitHub manquant : PORTAL_EMAIL"
+            MISSING=1
+          fi
+          if [ "$HAS_INGEST_TOKEN" != "true" ]; then
+            echo "::error::Secret GitHub manquant : INGEST_TOKEN"
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+          echo "[Config] Secrets requis présents."
+
+      - name: Installer les dépendances npm
+        if: steps.slot.outputs.run == 'true'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Mettre en cache les binaires Playwright
+        if: steps.slot.outputs.run == 'true'
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'bun.lock') }}
+
+      - name: Installer Chromium via Playwright
+        if: steps.slot.outputs.run == 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Exécuter la collecte et l'ingestion Worker
+        if: steps.slot.outputs.run == 'true'
+        env:
+          PORTAL_EMAIL: ${{ secrets.PORTAL_EMAIL }}
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          INGEST_URL: ${{ vars.INGEST_URL || 'https://task-archive.compte-1.workers.dev/api/ingest' }}
+          PORTAL_URL: ${{ vars.PORTAL_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board' }}
+          PORTAL_WELCOME_URL: ${{ vars.PORTAL_WELCOME_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome' }}
+          HOME_POSTCODE: ${{ vars.HOME_POSTCODE || '45000' }}
+          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,09:00,10:00,14:00,16:00,18:00' }}
+          TIMEZONE: Europe/Paris
+          SAVE_BOARD_MHT: ${{ vars.SAVE_BOARD_MHT || 'true' }}
+          SAVE_TASK_MHT: ${{ inputs.save_task_mht || vars.SAVE_TASK_MHT || 'true' }}
+          HEADLESS: "true"
+          EPHEMERAL_CONTEXT: "true"
+          COLLECT_TRIGGER: ${{ github.event_name == 'schedule' && 'github-actions-cron' || 'github-actions-manual' }}
+        run: npm run collect:once
+
+      - name: Sauvegarder les archives MHT et le rapport JSON
+        if: always() && steps.slot.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mission-radar-archives-${{ github.run_id }}
+          path: |
+            archives/*.mht
+            reports/*.json
+          retention-days: 7
+          if-no-files-found: warn
