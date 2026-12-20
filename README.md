@@ -1,25 +1,22 @@
-# TaskArchive
+# TaskArchive — Mission Radar
 
-**TaskArchive** est un outil open source local qui permet d'archiver des pages web au format **MHTML** (`.mht` / `.mhtml`) à l'aide de Chromium et Playwright.
+**Mission Radar** transforme TaskArchive en assistant local de sélection des missions : il récupère les pages MHT du portail à intervalles définis, extrait les informations visibles et classe les missions selon leur distance estimée et leur rentabilité avant acceptation.
 
-Le projet vise notamment les portails web authentifiés dont les pages de tasks doivent pouvoir être consultées hors ligne.
+L'outil n'accepte ni ne demande aucune mission à votre place. Il ne contourne pas l'authentification.
 
-## Fonctionnalités
+## Fonctions
 
-- Ouvre un navigateur Chromium visible.
-- Permet de se connecter manuellement au portail dans le navigateur.
-- Conserve le profil local du navigateur entre les lancements.
-- Détecte automatiquement sur la page courante les liens contenant le paramètre `taskid`.
-- Archive les pages détectées en série, sans demander de confirmation pour chaque task.
-- Propose aussi un mode de saisie manuelle des URLs.
-- Garde les profils et les archives sur la machine locale, jamais dans le dépôt Git.
-
-## Prérequis
-
-- Node.js 20 ou plus récent
-- npm
+- Connexion manuelle au portail dans Chromium et conservation locale de la session.
+- Collecte automatique par défaut à **08:00, 09:00, 10:00**, puis **14:00, 16:00 et 18:00** (heure locale de l'appareil).
+- Archivage MHT des pages de détails de chaque mission ; un passage suivant actualise les archives.
+- Extraction de la date/heure, durée, montant affiché et code postal de la mission.
+- Classement avec estimation du trajet aller-retour, coût kilométrique, revenu net estimé et taux horaire effectif.
+- Rapport JSON horodaté conservé localement dans `reports/`, avec un aperçu des meilleures missions dans le terminal.
+- Réglages modifiables dans `task-archive.config.json`.
 
 ## Installation
+
+Node.js 20+ et npm sont requis.
 
 ```bash
 git clone https://github.com/Weblocalis/task-archive.git
@@ -28,35 +25,52 @@ npm install
 npx playwright install chromium
 ```
 
-## Utilisation
+## Première configuration et lancement planifié
 
-Lancez l'outil :
+```bash
+npm run schedule
+```
+
+Au premier lancement :
+1. Indiquez l'URL de la liste des missions du portail.
+2. Saisissez votre code postal de départ.
+3. Une fenêtre Chromium s'ouvre : connectez-vous manuellement, puis affichez la liste des missions.
+4. Appuyez sur Entrée dans le terminal.
+
+La configuration et le profil d'authentification sont conservés localement. Le collecteur fait une première capture immédiatement, puis attend les horaires prévus.
+
+**Le processus doit rester lancé et l'appareil doit être allumé, connecté à Internet et non en veille** aux horaires de collecte. Le lancement automatique après redémarrage de l'appareil n'est pas encore configuré.
+
+## Modèle de rentabilité
+
+Les valeurs initiales du fichier de configuration sont des hypothèses modifiables, pas des coûts réels garantis :
+
+- coût de déplacement : 0,35 €/km ;
+- distance routière estimée : distance géographique × 1,3 ;
+- vitesse moyenne de trajet : 60 km/h ;
+- seuil de taux horaire : 20 €/h ;
+- distance maximale : 100 km (distance à vol d'oiseau).
+
+Le calcul retranche un coût estimé de l'aller-retour et inclut le temps de trajet dans le taux horaire effectif. La géolocalisation de départ et celle des missions sont approximées à partir des codes postaux via la Base Adresse Nationale. Cela ne remplace pas un calcul d'itinéraire routier ni une estimation exacte du coût réel. Les missions dont les informations sont manquantes sont marquées « Données insuffisantes ».
+
+## Confidentialité
+
+- Les archives MHT peuvent contenir des adresses et données personnelles : elles ne doivent pas être publiées.
+- Les archives, rapports et configuration locale sont ignorés par Git.
+- Le profil Chromium contient cookies et données de session : ne le partagez pas.
+- Utilisez uniquement un compte et des pages auxquels vous êtes autorisé à accéder et respectez les conditions du portail.
+
+## Mode d'archivage manuel historique
 
 ```bash
 npm start
 ```
 
-1. Collez l'URL de départ du portail (page de connexion ou plateforme).
-2. Une fenêtre Chromium s'ouvre. Connectez-vous manuellement si nécessaire.
-3. Affichez la plateforme contenant la liste des tasks, puis confirmez dans le terminal.
-4. Choisissez le mode 1 pour détecter et archiver automatiquement les liens `taskid` de la page, ou le mode 2 pour saisir des URLs une par une.
-5. Les fichiers MHTML sont enregistrés dans le dossier local `archives/`.
-
-Le profil de session est conservé dans `.task-archive-profile/`. Pour effacer la session locale, fermez le navigateur puis supprimez ce dossier.
-
-## Confidentialité et sécurité
-
-- Les archives peuvent contenir des informations personnelles, adresses, détails de missions et données de compte. Elles sont ignorées par Git.
-- Le profil Chromium contient des données de session et cookies : ne le partagez pas.
-- Ne publiez pas d'archives de portails privés dans un dépôt public.
-- TaskArchive ne contourne pas l'authentification ni les contrôles d'accès. Utilisez-le uniquement avec un compte et des pages auxquels vous êtes autorisé à accéder.
-- Respectez les conditions d'utilisation du portail et les règles applicables aux données personnelles.
+Cette commande conserve l'ancien flux interactif de capture manuelle.
 
 ## Limites
 
-MHTML conserve généralement le contenu HTML et les ressources capturées, mais certains contenus dynamiques, actions interactives ou ressources protégées peuvent ne pas être disponibles hors ligne. Le résultat dépend de la page et du navigateur.
-
-La détection automatique est basée sur les liens HTML présents dans la page affichée. Les tasks chargées uniquement lors d'un scroll ou par une autre interaction ne seront pas forcément détectées.
+L'extraction dépend des éléments HTML visibles sur le portail et de sa structure actuelle. Une modification du portail peut nécessiter une adaptation du parseur. Le classement est une aide à la décision, non une garantie de rentabilité.
 
 ## Licence
 
