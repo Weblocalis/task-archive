@@ -9,8 +9,9 @@ Le projet vise notamment les portails web authentifiés dont les pages de tasks 
 - Ouvre un navigateur Chromium visible.
 - Permet de se connecter manuellement au portail dans le navigateur.
 - Conserve le profil local du navigateur entre les lancements.
-- Navigue vers les pages de tasks fournies par l'utilisateur.
-- Enregistre une capture MHTML de la page courante.
+- Détecte automatiquement sur la page courante les liens contenant le paramètre `taskid`.
+- Archive les pages détectées en série, sans demander de confirmation pour chaque task.
+- Propose aussi un mode de saisie manuelle des URLs.
 - Garde les profils et les archives sur la machine locale, jamais dans le dépôt Git.
 
 ## Prérequis
@@ -37,10 +38,9 @@ npm start
 
 1. Collez l'URL de départ du portail (page de connexion ou plateforme).
 2. Une fenêtre Chromium s'ouvre. Connectez-vous manuellement si nécessaire.
-3. Revenez au terminal et confirmez que la page est prête.
-4. Collez l'URL d'une page de task à archiver.
-5. Le fichier MHTML est enregistré dans le dossier local `archives/`.
-6. Répétez pour les autres tasks. Une entrée vide à l'invite URL termine la session.
+3. Affichez la plateforme contenant la liste des tasks, puis confirmez dans le terminal.
+4. Choisissez le mode 1 pour détecter et archiver automatiquement les liens `taskid` de la page, ou le mode 2 pour saisir des URLs une par une.
+5. Les fichiers MHTML sont enregistrés dans le dossier local `archives/`.
 
 Le profil de session est conservé dans `.task-archive-profile/`. Pour effacer la session locale, fermez le navigateur puis supprimez ce dossier.
 
@@ -55,6 +55,8 @@ Le profil de session est conservé dans `.task-archive-profile/`. Pour effacer l
 ## Limites
 
 MHTML conserve généralement le contenu HTML et les ressources capturées, mais certains contenus dynamiques, actions interactives ou ressources protégées peuvent ne pas être disponibles hors ligne. Le résultat dépend de la page et du navigateur.
+
+La détection automatique est basée sur les liens HTML présents dans la page affichée. Les tasks chargées uniquement lors d'un scroll ou par une autre interaction ne seront pas forcément détectées.
 
 ## Licence
 
