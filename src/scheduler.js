@@ -154,22 +154,37 @@ async function main() {
   console.log("Ctrl+C pour arrêter. Les rapports locaux sont écrits dans reports/.\n");
 
   await runCollection(config, "démarrage");
+  const pendingRuns = [];
+  const lastRunBySlot = new Map();
   let running = false;
-  const completedSlots = new Set();
-  const tick = async () => {
+
+  async function processQueue() {
+    if (running) return;
+    running = true;
+    try {
+      while (pendingRuns.length) {
+        const slot = pendingRuns.shift();
+        try { await runCollection(config, `planifié ${slot}`); }
+        catch (error) { console.error(`Collecte ${slot} échouée: ${error.message}`); }
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  function pollSchedule() {
     const now = new Date();
     const current = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const slotKey = `${now.toLocaleDateString("fr-CA")}-${current}`;
-    if (config.schedule.includes(current) && !running && !completedSlots.has(slotKey)) {
-      running = true;
-      completedSlots.add(slotKey);
-      try { await runCollection(config, `planifié ${current}`); }
-      catch (error) { console.error(`Collecte ${current} échouée: ${error.message}`); }
-      finally { running = false; }
+    const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    if (config.schedule.includes(current) && lastRunBySlot.get(current) !== dateKey) {
+      lastRunBySlot.set(current, dateKey);
+      pendingRuns.push(current);
+      void processQueue();
     }
-    setTimeout(tick, 20000);
-  };
-  tick();
+    setTimeout(pollSchedule, 15000);
+  }
+
+  pollSchedule();
 }
 
 main().catch((error) => {
