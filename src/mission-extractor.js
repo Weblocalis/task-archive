@@ -17,8 +17,7 @@ function parseDate(text) {
 
 function parseDuration(text) {
   const match = text.match(/\bDuration\s+(\d{1,2}):(\d{2})\b/i);
-  if (!match) return null;
-  return Number(match[1]) + Number(match[2]) / 60;
+  return match ? Number(match[1]) + Number(match[2]) / 60 : null;
 }
 
 function parseAmount(text) {
@@ -41,7 +40,7 @@ export function extractMissions(pageData) {
     return [{
       taskId,
       url: card.url,
-      title: (text.match(/Montage de meubles IKEA/i)?.[0] ?? "Mission de montage"),
+      title: text.match(/Montage de meubles IKEA/i)?.[0] ?? "Mission de montage",
       scheduledAt: parseDate(text),
       durationHours: parseDuration(text),
       amountEUR: parseAmount(text),
@@ -54,16 +53,9 @@ export function extractMissions(pageData) {
 export function collectMissionCards() {
   const anchors = [...document.querySelectorAll('a[href*="taskid="]')];
   return anchors.map((anchor) => {
-    let card = anchor.closest(".test_task_card2");
-    if (!card) {
-      let parent = anchor.parentElement;
-      for (let depth = 0; parent && depth < 8; depth += 1, parent = parent.parentElement) {
-        if (parent.querySelector(".paym") && parent.querySelector('[id*="datetime"]')) {
-          card = parent;
-          break;
-        }
-      }
-    }
+    // In the portal's listing, each task has its own *-datetime wrapper.
+    // The .test_task_card2 element surrounds the complete gallery, not one task.
+    const card = anchor.closest('[id*="-datetime"]');
     return { url: anchor.href, text: card?.innerText ?? anchor.parentElement?.innerText ?? "" };
   }).filter((entry) => {
     try {
