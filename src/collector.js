@@ -1,5 +1,5 @@
 import { chromium } from "playwright";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { collectMissionCards, extractMissions } from "./mission-extractor.js";
 import { geocodePostcode, rankMissions } from "./scoring.js";
@@ -503,7 +503,7 @@ export async function pushToIngestApi(ingestUrl, ingestToken, trigger, missions)
         authorization: `Bearer ${ingestToken}`,
         "content-type": "application/json"
       },
-      body: JSON.stringify({ trigger, missions })
+      body: JSON.stringify({ trigger, snapshot: true, missions })
     });
     const text = await response.text();
     if (!response.ok) {
@@ -557,6 +557,9 @@ export async function collectPortalMissions(config, options = {}) {
   const boardUrl = config.portalUrl;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 
+  // Each run represents the live board: discard prior local snapshots before writing the new ones.
+  await rm(ARCHIVES_PATH, { recursive: true, force: true });
+  await rm(REPORTS_PATH, { recursive: true, force: true });
   await mkdir(ARCHIVES_PATH, { recursive: true });
   await mkdir(REPORTS_PATH, { recursive: true });
 
@@ -623,7 +626,7 @@ export async function collectPortalMissions(config, options = {}) {
 
     let boardArchive = null;
     if (saveBoardMht) {
-      const boardFile = `board-${stamp}.mht`;
+      const boardFile = "board.mht";
       await captureMhtml(context, page, path.join(ARCHIVES_PATH, boardFile));
       boardArchive = `archives/${boardFile}`;
       console.log(`[Collecte] Archive tableau enregistrée : ${boardArchive}`);
@@ -690,21 +693,19 @@ export async function collectPortalMissions(config, options = {}) {
       ranking: ranked
     };
 
-    const reportPath = path.join(REPORTS_PATH, `missions-${stamp}.json`);
+    const reportPath = path.join(REPORTS_PATH, "missions-latest.json");
     await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", "utf8");
 
     let ingestStatus = { skipped: true, reason: "not-configured" };
     if (options.pushToIngest !== false && ingestUrl) {
-      if (!missions.length) {
-        ingestStatus = { skipped: true, reason: "no-missions" };
-        console.log("[Ingestion] Ignorée (tableau authentifié vide : 0 mission à transmettre).");
-      } else if (!ingestToken) {
+      if (!ingestToken) {
         ingestStatus = { skipped: true, reason: "no-ingest-token" };
         console.error(`[Ingestion] Ignorée : INGEST_TOKEN manquant pour ${ingestUrl}`);
       } else {
         try {
+          // Send an explicit full snapshot, including an authenticated empty board.
           ingestStatus = await pushToIngestApi(ingestUrl, ingestToken, trigger, missions);
-          console.log(`[Ingestion] Ingestion réussie : ${ingestStatus.result?.accepted ?? missions.length} mission(s) acceptée(s) par ${ingestUrl}`);
+          console.log(`[Ingestion] Snapshot synchronisé : ${ingestStatus.result?.accepted ?? missions.length} mission(s) disponibles.`);
         } catch (err) {
           ingestStatus = { skipped: false, error: err.message };
           console.error(`[Ingestion] Échec d'envoi vers ${ingestUrl} : ${err.message}`);
