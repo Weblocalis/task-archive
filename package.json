@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node src/cli.js",
-    "schedule": "node src/scheduler.js"
+    "schedule": "node src/scheduler.js",
+    "test": "node --test"
   },
   "dependencies": {
     "playwright": "^1.57.0"
