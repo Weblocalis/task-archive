@@ -138,7 +138,9 @@ async function ingest(request, env) {
   const expected = String(env.INGEST_TOKEN || "").trim();
   if (!expected || !token || token !== expected) return json({ error: "Unauthorized" }, 401);
   let body; try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+  if (body.snapshot !== true) return json({ error: "A full snapshot is required" }, 400);
   if (!Array.isArray(body.missions) || body.missions.length > 200) return json({ error: "missions must be an array (max 200)" }, 400);
+  if (body.missions.some((m) => !m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128)) return json({ error: "Every mission requires a valid taskId" }, 400);
   const now = new Date().toISOString();
   const postcodeCache = new Map();
   const settings = await getSettings(env);
