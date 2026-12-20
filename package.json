@@ -1,0 +1,16 @@
+{
+  "name": "task-archive",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Archive des pages web au format MHTML avec Chromium et Playwright.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/cli.js"
+  },
+  "dependencies": {
+    "playwright": "^1.57.0"
+  }
+}
