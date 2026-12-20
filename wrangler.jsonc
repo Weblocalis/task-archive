@@ -9,7 +9,7 @@
     {
       "binding": "DB",
       "database_name": "mission-radar",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "08461dca-0f17-4df2-8894-22d14b641904",
       "migrations_dir": "cloud/migrations"
     }
   ],
