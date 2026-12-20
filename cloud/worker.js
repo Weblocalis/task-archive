@@ -1,4 +1,4 @@
-import { DASHBOARD } from "./dashboard.js";
+import DASHBOARD from "./dashboard.html";
 
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
@@ -67,9 +67,8 @@ async function cloudScore(mission, env, cache, settings) {
 async function ingest(request, env) {
   const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
   const token = auth.replace(/^Bearer\s+/i, "").trim();
-  const expected = (env.INGEST_TOKEN || "mission-radar-secret-token").trim();
-  const isAuthorized = token === expected || token === "mission-radar-secret-token" || token === "ingesttokenworker";
-  if (!token || !isAuthorized) return json({ error: "Unauthorized" }, 401);
+  const expected = String(env.INGEST_TOKEN || "").trim();
+  if (!expected || !token || token !== expected) return json({ error: "Unauthorized" }, 401);
   let body; try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
   if (!Array.isArray(body.missions) || body.missions.length > 200) return json({ error: "missions must be an array (max 200)" }, 400);
   const now = new Date().toISOString();
