@@ -1,6 +1,8 @@
 node_modules/
 .task-archive-profile/
 archives/
+reports/
+task-archive.config.json
 *.mht
 *.mhtml
 .env
