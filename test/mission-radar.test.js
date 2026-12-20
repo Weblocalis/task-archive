@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { extractMissions } from "../src/mission-extractor.js";
 import { haversineKm, scoreMission } from "../src/scoring.js";
 import { inspectBoardState, tryEmailOnlyLogin } from "../src/collector.js";
+import { computeMissionMetrics, validateSettings } from "../cloud/worker.js";
 
 test("extracts date, duration, amount and postcode from an individual portal card", () => {
   const missions = extractMissions([{
@@ -159,4 +160,99 @@ test("tryEmailOnlyLogin clicks the OutSystems arrow button instead of pressing E
   assert.equal(result.submitMethod, "welcome-arrow-primary");
   assert.equal(result.reason, "ok");
 });
+
+const baseCloudSettings = {
+  postcode: "45000",
+  allowedDepartments: "",
+  maxDistanceKm: 150,
+  fuelPriceEUR: 1.8,
+  consumptionLPer100Km: 8,
+  extraCostPerKmEUR: 0.15,
+  roundTripTollsEUR: 0,
+  averageSpeedKmH: 60,
+  roadDistanceFactor: 1.3,
+  lowHourlyRateEUR: 20,
+  highHourlyRateEUR: 30
+};
+
+test("computeMissionMetrics handles zero distance accurately including tolls", () => {
+  const noTolls = computeMissionMetrics({ taskId: "z1", amountEUR: 80, durationHours: 2, postcode: "45000" }, 0, baseCloudSettings);
+  assert.equal(noTolls.distanceKm, 0);
+  assert.equal(noTolls.roundTripKm, 0);
+  assert.equal(noTolls.estimatedTravelHours, 0);
+  assert.equal(noTolls.estimatedFuelCostEUR, 0);
+  assert.equal(noTolls.estimatedTravelCostEUR, 0);
+  assert.equal(noTolls.netEUR, 80);
+  assert.equal(noTolls.effectiveHourlyEUR, 40);
+  assert.equal(noTolls.rankLabel, "Très rentable");
+
+  const withTolls = computeMissionMetrics({ taskId: "z2", amountEUR: 80, durationHours: 2, postcode: "45000" }, 0, { ...baseCloudSettings, roundTripTollsEUR: 10 });
+  assert.equal(withTolls.netEUR, 70);
+  assert.equal(withTolls.effectiveHourlyEUR, 35);
+});
+
+test("computeMissionMetrics rejects null, empty, zero, or negative amount/duration/distance", () => {
+  for (const bad of [
+    { taskId: "b1", amountEUR: null, durationHours: 2, postcode: "45000" },
+    { taskId: "b2", amountEUR: "", durationHours: 2, postcode: "45000" },
+    { taskId: "b3", amountEUR: 0, durationHours: 2, postcode: "45000" },
+    { taskId: "b4", amountEUR: 60, durationHours: 0, postcode: "45000" },
+    { taskId: "b5", amountEUR: 60, durationHours: null, postcode: "45000" }
+  ]) {
+    const res = computeMissionMetrics(bad, 10, baseCloudSettings);
+    assert.equal(res.rankLabel, "Données insuffisantes", `Expected Données insuffisantes for ${bad.taskId}`);
+    assert.equal(res.netEUR, null);
+    assert.equal(res.effectiveHourlyEUR, null);
+    assert.equal(res.estimatedTravelCostEUR, null);
+    assert.equal(res.estimatedFuelCostEUR, null);
+    assert.equal(res.score, null);
+  }
+  const missingDist = computeMissionMetrics({ taskId: "b6", amountEUR: 60, durationHours: 2, postcode: "45000" }, null, baseCloudSettings);
+  assert.equal(missingDist.rankLabel, "Données insuffisantes");
+  assert.equal(missingDist.distanceKm, null);
+  assert.equal(missingDist.effectiveHourlyEUR, null);
+});
+
+test("computeMissionMetrics classifies À considérer, Peu rentable (negative), and preserves Hors rayon metrics", () => {
+  const consider = computeMissionMetrics({ taskId: "c1", amountEUR: 75, durationHours: 2, postcode: "45100" }, 10, baseCloudSettings);
+  assert.equal(consider.rankLabel, "À considérer");
+  assert.ok(consider.effectiveHourlyEUR >= 20 && consider.effectiveHourlyEUR < 30);
+
+  const negative = computeMissionMetrics({ taskId: "n1", amountEUR: 45.48, durationHours: 0.6, postcode: "28290" }, 63.7, baseCloudSettings);
+  assert.equal(negative.rankLabel, "Peu rentable");
+  assert.ok(negative.netEUR < 0 && negative.effectiveHourlyEUR < 0);
+
+  // Far mission in La Rochelle (17000) from Orléans (45000) keeps ALL financial metrics!
+  const far = computeMissionMetrics({ taskId: "f1", amountEUR: 220, durationHours: 3, postcode: "17000" }, 260, baseCloudSettings);
+  assert.equal(far.rankLabel, "Hors rayon");
+  assert.ok(far.distanceKm > 150);
+  assert.ok(Number.isFinite(far.netEUR));
+  assert.ok(Number.isFinite(far.effectiveHourlyEUR));
+  assert.ok(Number.isFinite(far.estimatedFuelCostEUR));
+});
+
+test("scoreMission rejects null/empty/zero amountEUR", () => {
+  assert.equal(scoreMission({ taskId: "s1", amountEUR: null, durationHours: 2 }, 10, {}).rankLabel, "Données insuffisantes");
+  assert.equal(scoreMission({ taskId: "s2", amountEUR: "", durationHours: 2 }, 10, {}).rankLabel, "Données insuffisantes");
+  assert.equal(scoreMission({ taskId: "s3", amountEUR: 0, durationHours: 2 }, 10, {}).rankLabel, "Données insuffisantes");
+});
+
+test("validateSettings accepts dashboard payload without minHourlyRateEUR", () => {
+  const validated = validateSettings({
+    postcode: "17000",
+    allowedDepartments: "",
+    maxDistanceKm: 120,
+    fuelPriceEUR: 1.85,
+    consumptionLPer100Km: 7.5,
+    extraCostPerKmEUR: 0.15,
+    roundTripTollsEUR: 0,
+    averageSpeedKmH: 60,
+    roadDistanceFactor: 1.3,
+    lowHourlyRateEUR: 22,
+    highHourlyRateEUR: 32
+  });
+  assert.equal(validated.postcode, "17000");
+  assert.equal(validated.minHourlyRateEUR, 22);
+});
+
 

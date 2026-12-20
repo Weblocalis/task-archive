@@ -1,6 +1,6 @@
 import DASHBOARD from "./dashboard.js";
 
-const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
+const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
 const GEO_TIMEOUT_MS = 4000;
@@ -84,24 +84,89 @@ async function getSettings(env) {
   const row = await env.DB.prepare("SELECT payload FROM mission_radar_settings WHERE id = 1").first();
   return { ...SETTINGS_DEFAULTS, postcode: String(env.HOME_POSTCODE || ""), ...(row ? JSON.parse(row.payload) : {}) };
 }
-function validateSettings(input) {
+function toFiniteNumber(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function validateSettings(input) {
   const numeric = ["maxDistanceKm","fuelPriceEUR","consumptionLPer100Km","extraCostPerKmEUR","roundTripTollsEUR","averageSpeedKmH","roadDistanceFactor","minHourlyRateEUR","lowHourlyRateEUR","highHourlyRateEUR"];
   const settings = { ...SETTINGS_DEFAULTS, postcode: String(input.postcode || "").trim(), allowedDepartments: String(input.allowedDepartments || "").trim() };
   if (settings.postcode && !/^\d{5}$/.test(settings.postcode)) throw new Error("Le code postal doit contenir 5 chiffres.");
   settings.allowedDepartments = settings.allowedDepartments.split(/[;,\s]+/).filter(Boolean).map(v => v.padStart(2,"0")).join(",");
   if (settings.allowedDepartments && settings.allowedDepartments.split(",").some(v => !/^\d{2,3}$/.test(v))) throw new Error("Départements invalides.");
   for (const key of numeric) {
-    const value = Number(input[key]);
+    const raw = key === "minHourlyRateEUR" && (input[key] === undefined || input[key] === null || input[key] === "")
+      ? (input.lowHourlyRateEUR ?? SETTINGS_DEFAULTS.minHourlyRateEUR)
+      : input[key];
+    const value = Number(raw);
     if (!Number.isFinite(value) || value < 0 || value > 10000) throw new Error("Valeur invalide : " + key);
     settings[key] = value;
   }
   if (settings.averageSpeedKmH < 5 || settings.roadDistanceFactor < 1 || settings.roadDistanceFactor > 3 || settings.consumptionLPer100Km > 100 || settings.highHourlyRateEUR < settings.lowHourlyRateEUR) throw new Error("Vérifie vitesse, facteur routier, consommation et seuils horaires.");
   return settings;
 }
+
+export function computeMissionMetrics(mission, straightDistance, settings, destPostcode = "") {
+  const resolvedSettings = { ...SETTINGS_DEFAULTS, ...(settings || {}) };
+  const amount = toFiniteNumber(mission && mission.amountEUR);
+  const duration = toFiniteNumber(mission && mission.durationHours);
+  const distValid = straightDistance !== null && straightDistance !== undefined && Number.isFinite(straightDistance) && straightDistance >= 0;
+  if (!distValid || amount === null || amount <= 0 || duration === null || duration <= 0) {
+    return {
+      ...mission,
+      distanceKm: distValid ? Math.round(straightDistance * resolvedSettings.roadDistanceFactor * 10) / 10 : null,
+      roundTripKm: null,
+      estimatedTravelHours: null,
+      estimatedFuelCostEUR: null,
+      estimatedTravelCostEUR: null,
+      netEUR: null,
+      effectiveHourlyEUR: null,
+      score: null,
+      rankLabel: "Données insuffisantes"
+    };
+  }
+  const distanceKm = straightDistance * resolvedSettings.roadDistanceFactor;
+  const roundTripKm = distanceKm * 2;
+  const travelHours = roundTripKm / resolvedSettings.averageSpeedKmH;
+  const fuelCost = roundTripKm * resolvedSettings.consumptionLPer100Km / 100 * resolvedSettings.fuelPriceEUR;
+  const travelCost = fuelCost + roundTripKm * resolvedSettings.extraCostPerKmEUR + resolvedSettings.roundTripTollsEUR;
+  const netEUR = Math.round((amount - travelCost) * 100) / 100;
+  const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
+  const cp = String(destPostcode || (mission && mission.postcode) || "").trim();
+  const missionDepartment = cp.slice(0, 2);
+  const allowed = String(resolvedSettings.allowedDepartments || "").split(",").filter(Boolean);
+  const outsideDepartment = allowed.length > 0 && !allowed.includes(missionDepartment);
+  const rankLabel = outsideDepartment
+    ? "Département non autorisé"
+    : distanceKm > resolvedSettings.maxDistanceKm
+      ? "Hors rayon"
+      : effectiveHourlyEUR < resolvedSettings.lowHourlyRateEUR
+        ? "Peu rentable"
+        : effectiveHourlyEUR >= resolvedSettings.highHourlyRateEUR
+          ? "Très rentable"
+          : "À considérer";
+  return {
+    ...mission,
+    distanceKm: Math.round(distanceKm * 10) / 10,
+    roundTripKm: Math.round(roundTripKm * 10) / 10,
+    estimatedTravelHours: Math.round(travelHours * 100) / 100,
+    estimatedFuelCostEUR: Math.round(fuelCost * 100) / 100,
+    estimatedTravelCostEUR: Math.round(travelCost * 100) / 100,
+    netEUR,
+    effectiveHourlyEUR,
+    score: Math.round(Math.max(0, effectiveHourlyEUR) * 2 - distanceKm * 0.15),
+    rankLabel
+  };
+}
+
 async function cloudScore(mission, env, cache, settings) {
   const postcode = String(settings.postcode || env.HOME_POSTCODE || "").trim();
   const destPostcode = String(mission.postcode || "").trim();
-  if (!postcode || !destPostcode) return mission;
+  if (!postcode || !destPostcode) {
+    return computeMissionMetrics(mission, null, settings, destPostcode);
+  }
   let straightDistance = null;
   if (postcode === destPostcode) {
     straightDistance = 0;
@@ -111,26 +176,11 @@ async function cloudScore(mission, env, cache, settings) {
       cloudCoordinates(destPostcode, cache)
     ]);
     straightDistance = cloudDistanceKm(base, destination);
-    if (straightDistance === null && Number.isFinite(Number(mission.distanceKm)) && mission.distanceKm !== null) {
+    if (straightDistance === null && toFiniteNumber(mission.distanceKm) !== null) {
       return mission;
     }
   }
-  const amount = Number(mission.amountEUR), duration = Number(mission.durationHours);
-  if (straightDistance === null || !Number.isFinite(amount) || !Number.isFinite(duration) || duration <= 0) {
-    return { ...mission, distanceKm: straightDistance, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
-  }
-  const distanceKm = straightDistance * settings.roadDistanceFactor;
-  const roundTripKm = distanceKm * 2;
-  const travelHours = roundTripKm / settings.averageSpeedKmH;
-  const fuelCost = roundTripKm * settings.consumptionLPer100Km / 100 * settings.fuelPriceEUR;
-  const travelCost = fuelCost + roundTripKm * settings.extraCostPerKmEUR + settings.roundTripTollsEUR;
-  const netEUR = Math.round((amount - travelCost) * 100) / 100;
-  const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
-  const missionDepartment = destPostcode.slice(0,2);
-  const allowed = settings.allowedDepartments.split(",").filter(Boolean);
-  const outsideDepartment = allowed.length > 0 && !allowed.includes(missionDepartment);
-  const rankLabel = outsideDepartment ? "Département non autorisé" : distanceKm > settings.maxDistanceKm ? "Hors rayon" : effectiveHourlyEUR < settings.lowHourlyRateEUR ? "Peu rentable" : effectiveHourlyEUR >= settings.highHourlyRateEUR ? "Très rentable" : "À considérer";
-  return { ...mission, distanceKm: Math.round(distanceKm * 10) / 10, roundTripKm: Math.round(roundTripKm * 10) / 10, estimatedTravelHours: Math.round(travelHours * 100) / 100, estimatedFuelCostEUR: Math.round(fuelCost * 100) / 100, estimatedTravelCostEUR: Math.round(travelCost * 100) / 100, netEUR, effectiveHourlyEUR, score: Math.round(Math.max(0, effectiveHourlyEUR) * 2 - distanceKm * 0.15), rankLabel };
+  return computeMissionMetrics(mission, straightDistance, settings, destPostcode);
 }
 async function ingest(request, env) {
   const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";

@@ -22,11 +22,11 @@ export function haversineKm(from, to) {
 }
 
 export function scoreMission(mission, distanceKm, settings) {
-  const amount = mission.amountEUR;
-  const duration = mission.durationHours;
-  const valid = Number.isFinite(amount) && Number.isFinite(duration) && duration > 0 && distanceKm !== null;
+  const amount = (mission.amountEUR === null || mission.amountEUR === undefined || mission.amountEUR === "") ? NaN : Number(mission.amountEUR);
+  const duration = (mission.durationHours === null || mission.durationHours === undefined || mission.durationHours === "") ? NaN : Number(mission.durationHours);
+  const valid = Number.isFinite(amount) && amount > 0 && Number.isFinite(duration) && duration > 0 && distanceKm !== null && Number.isFinite(distanceKm) && distanceKm >= 0;
   if (!valid) {
-    return { ...mission, distanceKm, roundTripKm: distanceKm === null ? null : distanceKm * 2, estimatedTravelHours: null, estimatedTravelCostEUR: null, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
+    return { ...mission, distanceKm, roundTripKm: (distanceKm === null || !Number.isFinite(distanceKm)) ? null : Math.round(distanceKm * 2 * 10) / 10, estimatedTravelHours: null, estimatedTravelCostEUR: null, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
   }
 
   const roadFactor = settings.roadDistanceFactor ?? 1.3;
