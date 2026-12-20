@@ -1,0 +1,1461 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mission Radar — Rentabilité TaskRabbit</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #090d14;
+      --surface: #121824;
+      --surface-elevated: #172030;
+      --border: #1e293b;
+      --border-subtle: #182232;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --success-bg: rgba(16, 185, 129, 0.12);
+      --warning: #f59e0b;
+      --warning-bg: rgba(245, 158, 11, 0.12);
+      --danger: #ef4444;
+      --danger-bg: rgba(239, 68, 68, 0.12);
+      --info: #60a5fa;
+      --info-bg: rgba(96, 165, 250, 0.12);
+      --radius: 14px;
+      --radius-sm: 8px;
+      --radius-full: 9999px;
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 15px;
+      padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+      min-height: 100vh;
+    }
+
+    .num {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .app-shell {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 16px;
+    }
+
+    @media (min-width: 768px) {
+      .app-shell {
+        padding: 24px 32px;
+      }
+      body {
+        padding-bottom: 32px;
+      }
+    }
+
+    /* Top App Bar */
+    header.top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+
+    .brand-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-subtitle {
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-family: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 10px 16px;
+      min-height: 44px;
+      min-width: 44px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease, border-color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn:active {
+      transform: scale(0.98);
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #ffffff;
+    }
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover {
+      background: var(--surface-elevated);
+      border-color: var(--text-muted);
+    }
+
+    .btn-icon {
+      padding: 10px;
+      border-radius: var(--radius-sm);
+    }
+
+    /* KPI Summary Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    @media (min-width: 768px) {
+      .kpi-grid {
+        grid-template-columns: repeat(4, 1fr);
+        gap: 16px;
+        margin-bottom: 24px;
+      }
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .kpi-label {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .kpi-val {
+      font-size: 1.45rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .kpi-sub {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      margin-top: 4px;
+    }
+
+    /* Desktop Navigation Tabs */
+    .desktop-nav {
+      display: none;
+      gap: 6px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+
+    @media (min-width: 768px) {
+      .desktop-nav {
+        display: flex;
+      }
+    }
+
+    .nav-tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 8px 16px;
+      min-height: 40px;
+      border-radius: var(--radius-sm);
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: all 0.15s ease;
+    }
+
+    .nav-tab-btn:hover {
+      color: var(--text);
+      background: var(--surface);
+    }
+
+    .nav-tab-btn.active {
+      color: var(--text);
+      background: var(--surface);
+      border-color: var(--border);
+    }
+
+    /* Mobile Bottom Tab Bar */
+    .mobile-tab-bar {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: calc(64px + env(safe-area-inset-bottom, 0px));
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      background: rgba(18, 24, 36, 0.94);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      z-index: 50;
+    }
+
+    @media (min-width: 768px) {
+      .mobile-tab-bar {
+        display: none;
+      }
+    }
+
+    .mobile-tab-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 6px 4px;
+      min-height: 44px;
+      gap: 4px;
+      transition: color 0.15s ease;
+    }
+
+    .mobile-tab-item.active {
+      color: var(--primary);
+    }
+
+    .mobile-tab-item svg {
+      width: 22px;
+      height: 22px;
+      stroke-width: 2;
+    }
+
+    /* View Panes */
+    .view-pane {
+      display: none;
+    }
+    .view-pane.active {
+      display: block;
+    }
+
+    /* Toolbar: Search & Filter */
+    .toolbar {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    @media (min-width: 768px) {
+      .toolbar {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+    }
+
+    .search-wrap {
+      position: relative;
+      flex: 1;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 14px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-dim);
+      pointer-events: none;
+      width: 18px;
+      height: 18px;
+    }
+
+    .input-text, .select-input {
+      width: 100%;
+      height: 44px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0 14px;
+      font-family: inherit;
+      font-size: 0.92rem;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    .search-input {
+      padding-left: 42px;
+    }
+
+    .input-text:focus, .select-input:focus, textarea:focus {
+      border-color: var(--primary);
+    }
+
+    .filters-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      scrollbar-width: none;
+    }
+    .filters-row::-webkit-scrollbar {
+      display: none;
+    }
+
+    .filter-chip {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      padding: 7px 14px;
+      min-height: 38px;
+      border-radius: var(--radius-full);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+
+    .filter-chip.active {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border-color: var(--primary);
+    }
+
+    /* Mobile Mission Cards */
+    .mobile-cards-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    @media (min-width: 768px) {
+      .mobile-cards-list {
+        display: none;
+      }
+    }
+
+    .mission-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 0.15s ease;
+    }
+
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.3;
+    }
+
+    .card-meta-line {
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .verdict-text {
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: var(--radius-full);
+      white-space: nowrap;
+    }
+
+    .verdict-tres-rentable {
+      background: var(--success-bg);
+      color: var(--success);
+    }
+    .verdict-a-considerer {
+      background: var(--info-bg);
+      color: var(--info);
+    }
+    .verdict-peu-rentable {
+      background: var(--warning-bg);
+      color: var(--warning);
+    }
+    .verdict-hors-rayon, .verdict-trop-eloignee, .verdict-dept {
+      background: var(--danger-bg);
+      color: var(--danger);
+    }
+
+    .card-metrics-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr 1fr;
+      gap: 8px;
+      background: var(--bg);
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .card-metric-block {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .card-metric-label {
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      font-weight: 500;
+      text-transform: uppercase;
+    }
+
+    .card-metric-value {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--text);
+      margin-top: 2px;
+    }
+
+    .card-metric-value.hourly-accent {
+      color: var(--success);
+    }
+
+    .card-details-toggle {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 0;
+      text-align: left;
+    }
+
+    .card-details-toggle svg {
+      transition: transform 0.2s ease;
+    }
+    .card-details-toggle.open svg {
+      transform: rotate(180deg);
+    }
+
+    .card-details-content {
+      display: none;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      background: var(--surface-elevated);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      gap: 6px;
+      flex-direction: column;
+    }
+    .card-details-content.open {
+      display: flex;
+    }
+
+    .card-detail-row {
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px dashed var(--border);
+      padding-bottom: 4px;
+    }
+    .card-detail-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .card-actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-top: 6px;
+    }
+
+    /* Desktop Table */
+    .desktop-table-container {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow-x: auto;
+    }
+
+    @media (min-width: 768px) {
+      .desktop-table-container {
+        display: block;
+      }
+    }
+
+    table.missions-table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 820px;
+      font-size: 0.9rem;
+    }
+
+    table.missions-table th, table.missions-table td {
+      padding: 14px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    table.missions-table th {
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--surface);
+    }
+
+    table.missions-table tbody tr:hover {
+      background: var(--surface-elevated);
+    }
+
+    /* Settings & Forms */
+    .settings-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 24px;
+    }
+
+    @media (min-width: 768px) {
+      .settings-panel {
+        padding: 24px;
+      }
+    }
+
+    .panel-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .panel-desc {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-bottom: 18px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+
+    @media (min-width: 640px) {
+      .form-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    @media (min-width: 1024px) {
+      .form-grid {
+        grid-template-columns: repeat(3, 1fr);
+      }
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-group label {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    /* Simulator */
+    .sim-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 20px;
+    }
+
+    .sim-results {
+      margin-top: 18px;
+      padding: 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    @media (min-width: 640px) {
+      .sim-results {
+        grid-template-columns: repeat(4, 1fr);
+      }
+    }
+
+    .drop-zone {
+      border: 2px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 24px 16px;
+      text-align: center;
+      background: var(--surface-elevated);
+      cursor: pointer;
+      transition: border-color 0.15s ease;
+    }
+
+    .drop-zone:hover {
+      border-color: var(--primary);
+    }
+
+    .status-msg {
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--info);
+      margin-top: 10px;
+      min-height: 20px;
+    }
+
+    .empty-state {
+      padding: 48px 16px;
+      text-align: center;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+
+<div class="app-shell">
+  <!-- Top Bar -->
+  <header class="top-bar">
+    <div>
+      <div class="brand-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <path d="m4.93 4.93 4.24 4.24"></path>
+          <path d="m14.83 9.17 4.24-4.24"></path>
+          <path d="m14.83 14.83 4.24 4.24"></path>
+          <path d="m9.17 14.83-4.24 4.24"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        Mission Radar
+      </div>
+      <div class="brand-subtitle">Arbitrage rentabilité & trajets TaskRabbit</div>
+    </div>
+    <div style="display: flex; gap: 8px;">
+      <button id="refreshBtn" class="btn btn-secondary btn-icon" title="Actualiser les données" aria-label="Actualiser">
+        <svg id="refreshIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+          <path d="M3 3v5h5"></path>
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+          <path d="M16 21h5v-5"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- KPI Cards -->
+  <section class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Missions actives</div>
+      <div class="kpi-val num" id="kpiCount">—</div>
+      <div class="kpi-sub">En base locale</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Meilleur taux net</div>
+      <div class="kpi-val num" id="kpiBest" style="color: var(--success);">—</div>
+      <div class="kpi-sub">Après frais trajet</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Rayon max</div>
+      <div class="kpi-val num" id="kpiRadius">— km</div>
+      <div class="kpi-sub" id="kpiHome">Départ: 45000</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Dernière collecte</div>
+      <div class="kpi-val num" id="kpiLast" style="font-size: 1.05rem; margin-top: 4px;">—</div>
+      <div class="kpi-sub">Historique des runs</div>
+    </div>
+  </section>
+
+  <!-- Desktop Navigation Bar -->
+  <nav class="desktop-nav" aria-label="Navigation principale">
+    <button class="nav-tab-btn active" data-tab="tabMissions">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"></path></svg>
+      Missions
+    </button>
+    <button class="nav-tab-btn" data-tab="tabSimulator">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="16" height="20" x="4" y="2" rx="2"></rect><line x1="8" x2="16" y1="6" y2="6"></line><line x1="16" x2="16" y1="14" y2="18"></line><path d="M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"></path></svg>
+      Simulateur rapide
+    </button>
+    <button class="nav-tab-btn" data-tab="tabSettings">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+      Paramètres véhicule & calcul
+    </button>
+    <button class="nav-tab-btn" data-tab="tabImport">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" x2="12" y1="15" y2="3"></line></svg>
+      Importer MHT / JSON
+    </button>
+  </nav>
+
+  <!-- PANE 1: MISSIONS LIST -->
+  <main id="tabMissions" class="view-pane active">
+    <div class="toolbar">
+      <div class="search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+        <input id="searchInput" class="input-text search-input" type="search" placeholder="Filtrer code postal, mission, ID…" aria-label="Rechercher une mission">
+      </div>
+      <div style="display: flex; gap: 8px;">
+        <select id="sortSelect" class="select-input" aria-label="Ordre de tri" style="min-width: 190px;">
+          <option value="hourly">Taux horaire décroissant</option>
+          <option value="date">Date d'intervention</option>
+          <option value="distance">Distance croissante</option>
+          <option value="amount">Montant brut max</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="filters-row" style="margin-bottom: 14px;">
+      <button class="filter-chip active" data-filter="all">Toutes</button>
+      <button class="filter-chip" data-filter="tres-rentable">Très rentable (≥30€/h)</button>
+      <button class="filter-chip" data-filter="a-considerer">À considérer</button>
+      <button class="filter-chip" data-filter="peu-rentable">Peu rentable</button>
+      <button class="filter-chip" data-filter="hors-rayon">Hors rayon / Dépt</button>
+    </div>
+
+    <!-- Mobile Cards View -->
+    <div id="mobileCards" class="mobile-cards-list">
+      <div class="empty-state">Chargement des missions…</div>
+    </div>
+
+    <!-- Desktop Table View -->
+    <div class="desktop-table-container">
+      <table class="missions-table">
+        <thead>
+          <tr>
+            <th>Mission</th>
+            <th>Date & Heure</th>
+            <th>CP / Distance</th>
+            <th>Brut</th>
+            <th>Frais trajet</th>
+            <th>Net estimé</th>
+            <th>Taux net/h</th>
+            <th>Verdict</th>
+            <th>Lien</th>
+          </tr>
+        </thead>
+        <tbody id="desktopTableBody">
+          <tr><td colspan="9" style="text-align:center; padding: 32px;">Chargement…</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p style="font-size: 0.8rem; color: var(--text-dim); margin-top: 14px; text-align: center;">
+      Les calculs intègrent distance estimée × 1,3, aller-retour, temps de conduite et coût kilométrique. Acceptation manuelle obligatoire.
+    </p>
+  </main>
+
+  <!-- PANE 2: SIMULATOR -->
+  <section id="tabSimulator" class="view-pane">
+    <div class="sim-card">
+      <h2 class="panel-title">Simulateur rapide de rentabilité</h2>
+      <p class="panel-desc">Estime instantanément le reste net et ton taux horaire pour une proposition reçue sur le terrain.</p>
+      
+      <div class="form-grid">
+        <div class="form-group">
+          <label for="simPostcode">Code postal de la mission</label>
+          <input id="simPostcode" class="input-text num" maxlength="5" inputmode="numeric" placeholder="Ex: 45000">
+        </div>
+        <div class="form-group">
+          <label for="simDistanceKm">Distance estimée aller (km)</label>
+          <input id="simDistanceKm" class="input-text num" type="number" min="0" step="1" placeholder="Ex: 15">
+        </div>
+        <div class="form-group">
+          <label for="simDuration">Durée de travail prévue (heures)</label>
+          <input id="simDuration" class="input-text num" type="number" min="0.25" step="0.25" placeholder="Ex: 2.0" value="2.0">
+        </div>
+        <div class="form-group">
+          <label for="simAmount">Rémunération brute proposée (€)</label>
+          <input id="simAmount" class="input-text num" type="number" min="1" step="1" placeholder="Ex: 80" value="80">
+        </div>
+      </div>
+
+      <div style="margin-top: 16px;">
+        <button id="simCalcBtn" type="button" class="btn btn-primary" style="width: 100%;">
+          Calculer la rentabilité
+        </button>
+      </div>
+
+      <div class="sim-results" id="simResultsBox">
+        <div>
+          <div class="kpi-label">Trajet total A/R</div>
+          <div class="kpi-val num" id="simRoundTrip" style="font-size: 1.25rem;">—</div>
+        </div>
+        <div>
+          <div class="kpi-label">Coût carburant + usure</div>
+          <div class="kpi-val num" id="simTravelCost" style="font-size: 1.25rem;">—</div>
+        </div>
+        <div>
+          <div class="kpi-label">Net estimé en poche</div>
+          <div class="kpi-val num" id="simNet" style="font-size: 1.25rem; color: var(--text);">—</div>
+        </div>
+        <div>
+          <div class="kpi-label">Taux effectif / heure</div>
+          <div class="kpi-val num" id="simHourly" style="font-size: 1.25rem; color: var(--success);">—</div>
+        </div>
+      </div>
+      <div id="simVerdictBadge" style="margin-top: 12px; font-weight: 700; font-size: 0.95rem;"></div>
+    </div>
+  </section>
+
+  <!-- PANE 3: SETTINGS -->
+  <section id="tabSettings" class="view-pane">
+    <div class="settings-panel">
+      <h2 class="panel-title">Paramètres de rentabilité & véhicule</h2>
+      <p class="panel-desc">Ajuste tes coûts de déplacement réels et tes seuils d'exigence horaire pour recalculer toutes les missions.</p>
+
+      <div class="form-grid">
+        <div class="form-group">
+          <label for="cfg-postcode">Code postal de départ</label>
+          <input id="cfg-postcode" class="input-text num" inputmode="numeric" maxlength="5" placeholder="45000">
+        </div>
+        <div class="form-group">
+          <label for="cfg-departments">Départements autorisés</label>
+          <input id="cfg-departments" class="input-text" placeholder="45, 41, 28 (vide = tous)">
+        </div>
+        <div class="form-group">
+          <label for="cfg-maxDistanceKm">Rayon max aller (km)</label>
+          <input id="cfg-maxDistanceKm" class="input-text num" type="number" min="0" step="1">
+        </div>
+        <div class="form-group">
+          <label for="cfg-fuelPriceEUR">Prix carburant (€/L)</label>
+          <input id="cfg-fuelPriceEUR" class="input-text num" type="number" min="0" step="0.01">
+        </div>
+        <div class="form-group">
+          <label for="cfg-consumptionLPer100Km">Consommation (L/100 km)</label>
+          <input id="cfg-consumptionLPer100Km" class="input-text num" type="number" min="0" step="0.1">
+        </div>
+        <div class="form-group">
+          <label for="cfg-extraCostPerKmEUR">Usure & entretien (€/km)</label>
+          <input id="cfg-extraCostPerKmEUR" class="input-text num" type="number" min="0" step="0.01">
+        </div>
+        <div class="form-group">
+          <label for="cfg-roundTripTollsEUR">Péages aller-retour (€)</label>
+          <input id="cfg-roundTripTollsEUR" class="input-text num" type="number" min="0" step="0.5">
+        </div>
+        <div class="form-group">
+          <label for="cfg-averageSpeedKmH">Vitesse moyenne (km/h)</label>
+          <input id="cfg-averageSpeedKmH" class="input-text num" type="number" min="5" step="1">
+        </div>
+        <div class="form-group">
+          <label for="cfg-roadDistanceFactor">Facteur routier (vol d'oiseau ×)</label>
+          <input id="cfg-roadDistanceFactor" class="input-text num" type="number" min="1" max="3" step="0.05">
+        </div>
+        <div class="form-group">
+          <label for="cfg-lowHourlyRateEUR">Seuil « Peu rentable » (€/h)</label>
+          <input id="cfg-lowHourlyRateEUR" class="input-text num" type="number" min="0" step="1">
+        </div>
+        <div class="form-group">
+          <label for="cfg-highHourlyRateEUR">Seuil « Très rentable » (€/h)</label>
+          <input id="cfg-highHourlyRateEUR" class="input-text num" type="number" min="0" step="1">
+        </div>
+      </div>
+
+      <div style="margin-top: 20px; display: flex; flex-direction: column; gap: 10px;">
+        <button id="saveSettingsBtn" type="button" class="btn btn-primary" style="width: 100%;">
+          Enregistrer et recalculer les missions
+        </button>
+        <div id="settingsStatus" class="status-msg" role="status"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PANE 4: IMPORT MHT / JSON -->
+  <section id="tabImport" class="view-pane">
+    <div class="settings-panel">
+      <h2 class="panel-title">Importer des missions</h2>
+      <p class="panel-desc">Téléverse une archive de portail TaskRabbit (.mht) ou colle des missions au format JSON.</p>
+
+      <label class="drop-zone" for="mhtFileInput" style="display: block; margin-bottom: 16px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2" style="margin: 0 auto 8px auto; display: block;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" x2="12" y1="15" y2="3"></line></svg>
+        <div style="font-weight: 600; margin-bottom: 2px;">Choisir ou glisser un fichier .mht / .mhtml</div>
+        <div style="font-size: 0.8rem; color: var(--text-dim);">Extraction locale sécurisée dans le navigateur</div>
+        <input id="mhtFileInput" type="file" accept=".mht,.mhtml,message/rfc822" style="display: none;">
+      </label>
+
+      <div class="form-group" style="margin-bottom: 14px;">
+        <label for="ingestToken">Jeton d'ingestion (INGEST_TOKEN)</label>
+        <input id="ingestToken" class="input-text" type="password" value="mission-radar-secret-token" placeholder="Jeton d'authentification serveur" autocomplete="off">
+      </div>
+
+      <div class="form-group" style="margin-bottom: 16px;">
+        <label for="missionJson">Données JSON des missions</label>
+        <textarea id="missionJson" rows="6" class="input-text" style="height: auto; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; padding: 10px;" placeholder='{"trigger":"manual","missions":[{"taskId":"12345","title":"Montage de meubles IKEA","url":"https://...","scheduledAt":"2026-12-20T10:00:00.000Z","durationHours":2,"amountEUR":80,"postcode":"45000"}]}'></textarea>
+      </div>
+
+      <button id="importBtn" type="button" class="btn btn-primary" style="width: 100%;">
+        Valider et importer dans la base
+      </button>
+      <div id="importStatus" class="status-msg" role="status"></div>
+    </div>
+  </section>
+</div>
+
+<!-- Mobile Bottom Tab Bar -->
+<nav class="mobile-tab-bar" aria-label="Navigation mobile">
+  <button class="mobile-tab-item active" data-tab="tabMissions">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"></path></svg>
+    <span>Missions</span>
+  </button>
+  <button class="mobile-tab-item" data-tab="tabSimulator">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect width="16" height="20" x="4" y="2" rx="2"></rect><line x1="8" x2="16" y1="6" y2="6"></line><line x1="16" x2="16" y1="14" y2="18"></line><path d="M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"></path></svg>
+    <span>Simulateur</span>
+  </button>
+  <button class="mobile-tab-item" data-tab="tabSettings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+    <span>Paramètres</span>
+  </button>
+  <button class="mobile-tab-item" data-tab="tabImport">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" x2="12" y1="15" y2="3"></line></svg>
+    <span>Importer</span>
+  </button>
+</nav>
+
+<script>
+let missions = [];
+let appSettings = {};
+let activeFilter = 'all';
+
+const euro = (n) => Number.isFinite(Number(n)) ? Number(n).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' }) : '—';
+const val = (n) => Number.isFinite(Number(n)) ? Number(n) : null;
+const esc = (s) => String(s || '').replace(/[&<>'"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[c]));
+
+function getVerdictClass(label) {
+  const l = String(label || '').toLowerCase();
+  if (l.includes('très') || l.includes('tres')) return 'verdict-tres-rentable';
+  if (l.includes('considérer') || l.includes('considerer')) return 'verdict-a-considerer';
+  if (l.includes('peu')) return 'verdict-peu-rentable';
+  return 'verdict-hors-rayon';
+}
+
+function formatDate(iso) {
+  if (!iso) return 'Non planifiée';
+  try {
+    const d = new Date(iso);
+    return new Intl.DateTimeFormat('fr-FR', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit'
+    }).format(d);
+  } catch {
+    return '—';
+  }
+}
+
+function switchTab(targetId) {
+  document.querySelectorAll('.view-pane').forEach((pane) => {
+    pane.classList.toggle('active', pane.id === targetId);
+  });
+  document.querySelectorAll('.desktop-nav .nav-tab-btn, .mobile-tab-bar .mobile-tab-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === targetId);
+  });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+document.querySelectorAll('[data-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+document.querySelectorAll('.filter-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    document.querySelectorAll('.filter-chip').forEach((c) => c.classList.remove('active'));
+    chip.classList.add('active');
+    activeFilter = chip.dataset.filter;
+    render();
+  });
+});
+
+function render() {
+  const q = document.querySelector('#searchInput').value.trim().toLowerCase();
+  const sortMode = document.querySelector('#sortSelect').value;
+
+  let list = missions.filter((m) => {
+    const text = (m.title + ' ' + (m.postcode || '') + ' ' + (m.taskId || '') + ' ' + (m.rankLabel || '')).toLowerCase();
+    const matchesSearch = text.includes(q);
+    if (!matchesSearch) return false;
+
+    if (activeFilter === 'tres-rentable') return (m.rankLabel || '').toLowerCase().includes('très') || (m.rankLabel || '').toLowerCase().includes('tres');
+    if (activeFilter === 'a-considerer') return (m.rankLabel || '').toLowerCase().includes('considér') || (m.rankLabel || '').toLowerCase().includes('consider');
+    if (activeFilter === 'peu-rentable') return (m.rankLabel || '').toLowerCase().includes('peu');
+    if (activeFilter === 'hors-rayon') return (m.rankLabel || '').toLowerCase().includes('rayon') || (m.rankLabel || '').toLowerCase().includes('éloign') || (m.rankLabel || '').toLowerCase().includes('département');
+    return true;
+  });
+
+  list.sort((a, b) => {
+    if (sortMode === 'date') return (Date.parse(a.scheduledAt || 0) - Date.parse(b.scheduledAt || 0));
+    if (sortMode === 'distance') return ((val(a.distanceKm) ?? 1e9) - (val(b.distanceKm) ?? 1e9));
+    if (sortMode === 'amount') return ((val(b.amountEUR) ?? -1e9) - (val(a.amountEUR) ?? -1e9));
+    return ((val(b.effectiveHourlyEUR) ?? -1e9) - (val(a.effectiveHourlyEUR) ?? -1e9));
+  });
+
+  // Render Mobile Cards
+  const cardsHtml = list.length === 0
+    ? '<div class="empty-state">Aucune mission ne correspond aux critères.</div>'
+    : list.map((m, idx) => {
+      const vClass = getVerdictClass(m.rankLabel);
+      const dist = val(m.distanceKm) !== null ? m.distanceKm + ' km' : '— km';
+      const durHours = val(m.durationHours) !== null ? (Math.floor(m.durationHours) + 'h' + Math.round((m.durationHours % 1) * 60).toString().padStart(2, '0')) : '—';
+      const travelCost = val(m.estimatedTravelCostEUR) !== null ? euro(m.estimatedTravelCostEUR) : '—';
+      const roundTrip = val(m.roundTripKm) !== null ? m.roundTripKm + ' km' : '—';
+
+      return `
+        <article class="mission-card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">${esc(m.title || 'Mission')}</div>
+              <div class="card-meta-line">
+                <span>${formatDate(m.scheduledAt)}</span>
+                <span aria-hidden="true">·</span>
+                <span class="num">${esc(m.postcode || 'CP inconnu')}</span>
+                <span aria-hidden="true">·</span>
+                <span class="num">${dist}</span>
+              </div>
+            </div>
+            <span class="verdict-text ${vClass}">${esc(m.rankLabel || 'À évaluer')}</span>
+          </div>
+
+          <div class="card-metrics-grid">
+            <div class="card-metric-block">
+              <span class="card-metric-label">Taux Net/h</span>
+              <span class="card-metric-value num hourly-accent">${euro(m.effectiveHourlyEUR)}</span>
+            </div>
+            <div class="card-metric-block">
+              <span class="card-metric-label">Net estimé</span>
+              <span class="card-metric-value num">${euro(m.netEUR)}</span>
+            </div>
+            <div class="card-metric-block">
+              <span class="card-metric-label">Brut (${durHours})</span>
+              <span class="card-metric-value num">${euro(m.amountEUR)}</span>
+            </div>
+          </div>
+
+          <button class="card-details-toggle" type="button" onclick="toggleCardDetails(${idx})">
+            <span>Détails frais & trajet</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </button>
+
+          <div class="card-details-content" id="cardDetails_${idx}">
+            <div class="card-detail-row">
+              <span>Aller-retour estimé</span>
+              <span class="num">${roundTrip}</span>
+            </div>
+            <div class="card-detail-row">
+              <span>Frais de déplacement</span>
+              <span class="num">${travelCost}</span>
+            </div>
+            <div class="card-detail-row">
+              <span>Temps de route A/R</span>
+              <span class="num">${m.estimatedTravelHours ? m.estimatedTravelHours + ' h' : '—'}</span>
+            </div>
+            <div class="card-detail-row">
+              <span>ID TaskRabbit</span>
+              <span class="num">${esc(m.taskId)}</span>
+            </div>
+          </div>
+
+          <div class="card-actions">
+            <span style="font-size: 0.76rem; color: var(--text-dim);" class="num">Score ${m.score ?? '—'}</span>
+            ${m.url && String(m.url).startsWith('http') ? `
+              <a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="min-height: 38px; padding: 6px 14px; font-size: 0.8rem;">
+                Voir sur le portail
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" x2="21" y1="14" y2="3"></line></svg>
+              </a>
+            ` : ''}
+          </div>
+        </article>
+      `;
+    }).join('');
+
+  document.querySelector('#mobileCards').innerHTML = cardsHtml;
+
+  // Render Desktop Table
+  const tableRows = list.length === 0
+    ? '<tr><td colspan="9" style="text-align:center; padding: 32px;">Aucune mission disponible.</td></tr>'
+    : list.map((m) => {
+      const vClass = getVerdictClass(m.rankLabel);
+      const travelCost = val(m.estimatedTravelCostEUR) !== null ? euro(m.estimatedTravelCostEUR) : '—';
+      const dist = val(m.distanceKm) !== null ? m.distanceKm + ' km' : '—';
+
+      return `
+        <tr>
+          <td style="font-weight: 600;">${esc(m.title || 'Mission')}</td>
+          <td>${formatDate(m.scheduledAt)}</td>
+          <td class="num">${esc(m.postcode || '—')} <span style="color:var(--text-dim)">(${dist})</span></td>
+          <td class="num">${euro(m.amountEUR)}</td>
+          <td class="num" style="color: var(--text-dim);">${travelCost}</td>
+          <td class="num" style="font-weight: 600;">${euro(m.netEUR)}</td>
+          <td class="num" style="color: var(--success); font-weight: 700;">${euro(m.effectiveHourlyEUR)}</td>
+          <td><span class="verdict-text ${vClass}">${esc(m.rankLabel || 'À évaluer')}</span></td>
+          <td>
+            ${m.url && String(m.url).startsWith('http') ? `
+              <a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" style="color: var(--primary); text-decoration: none; font-weight: 600;">Ouvrir</a>
+            ` : '—'}
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+  document.querySelector('#desktopTableBody').innerHTML = tableRows;
+
+  // KPI Metrics
+  document.querySelector('#kpiCount').textContent = missions.length;
+  const bestRate = missions.reduce((max, m) => Math.max(max, val(m.effectiveHourlyEUR) ?? -Infinity), -Infinity);
+  document.querySelector('#kpiBest').textContent = Number.isFinite(bestRate) ? euro(bestRate) : '—';
+}
+
+window.toggleCardDetails = function(idx) {
+  const content = document.querySelector('#cardDetails_' + idx);
+  const btn = content.previousElementSibling;
+  const isOpen = content.classList.contains('open');
+  content.classList.toggle('open', !isOpen);
+  btn.classList.toggle('open', !isOpen);
+};
+
+// Refresh Data
+async function refresh() {
+  const icon = document.querySelector('#refreshIcon');
+  if (icon) icon.style.animation = 'spin 0.6s linear infinite';
+
+  try {
+    const [mRes, rRes] = await Promise.all([fetch('/api/missions'), fetch('/api/runs')]);
+    if (!mRes.ok || !rRes.ok) throw new Error('API indisponible');
+    const mData = await mRes.json();
+    const rData = await rRes.json();
+
+    missions = mData.missions || [];
+    const runs = rData.runs || [];
+    document.querySelector('#kpiLast').textContent = runs[0] ? formatDate(runs[0].created_at) : 'Aucune';
+    render();
+  } catch (err) {
+    document.querySelector('#mobileCards').innerHTML = '<div class="empty-state">Erreur de chargement API.</div>';
+    document.querySelector('#desktopTableBody').innerHTML = '<tr><td colspan="9" style="text-align:center;">Erreur API.</td></tr>';
+  } finally {
+    if (icon) icon.style.animation = 'none';
+  }
+}
+
+// Settings
+const settingKeys = [
+  'postcode', 'allowedDepartments', 'maxDistanceKm', 'fuelPriceEUR',
+  'consumptionLPer100Km', 'extraCostPerKmEUR', 'roundTripTollsEUR',
+  'averageSpeedKmH', 'roadDistanceFactor', 'lowHourlyRateEUR', 'highHourlyRateEUR'
+];
+
+async function loadSettings() {
+  try {
+    const res = await fetch('/api/settings');
+    if (!res.ok) throw new Error('API');
+    const data = await res.json();
+    appSettings = data.settings || {};
+
+    for (const key of settingKeys) {
+      const input = document.querySelector('#cfg-' + key);
+      if (input && appSettings[key] !== undefined) {
+        input.value = appSettings[key];
+      }
+    }
+
+    if (appSettings.maxDistanceKm) {
+      document.querySelector('#kpiRadius').textContent = appSettings.maxDistanceKm + ' km';
+    }
+    if (appSettings.postcode) {
+      document.querySelector('#kpiHome').textContent = 'Départ: ' + appSettings.postcode;
+      const simP = document.querySelector('#simPostcode');
+      if (simP && !simP.value) simP.value = appSettings.postcode;
+    }
+  } catch (err) {
+    console.warn('Erreur chargement paramètres:', err);
+  }
+}
+
+document.querySelector('#saveSettingsBtn').onclick = async () => {
+  const status = document.querySelector('#settingsStatus');
+  const payload = {};
+  for (const key of settingKeys) {
+    const input = document.querySelector('#cfg-' + key);
+    if (!input) continue;
+    payload[key] = input.type === 'number' ? Number(input.value) : input.value.trim();
+  }
+
+  status.textContent = 'Enregistrement des paramètres…';
+  try {
+    const saveRes = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!saveRes.ok) {
+      const errData = await saveRes.json();
+      throw new Error(errData.error || 'Erreur lors de la sauvegarde');
+    }
+
+    status.textContent = 'Recalcul des missions en cours…';
+    const recalcRes = await fetch('/api/recalculate', { method: 'POST' });
+    const recalcData = await recalcRes.json();
+    status.textContent = 'Paramètres appliqués ! ' + (recalcData.recalculated || 0) + ' mission(s) recalculée(s).';
+    await loadSettings();
+    await refresh();
+  } catch (e) {
+    status.textContent = 'Échec : ' + e.message;
+  }
+};
+
+// Simulator
+function runSimulation() {
+  const distanceKm = Number(document.querySelector('#simDistanceKm').value) || 0;
+  const duration = Number(document.querySelector('#simDuration').value) || 1;
+  const amount = Number(document.querySelector('#simAmount').value) || 0;
+
+  const roadFactor = Number(appSettings.roadDistanceFactor) || 1.3;
+  const speed = Number(appSettings.averageSpeedKmH) || 60;
+  const fuelPrice = Number(appSettings.fuelPriceEUR) || 1.8;
+  const consumption = Number(appSettings.consumptionLPer100Km) || 8;
+  const extraCost = Number(appSettings.extraCostPerKmEUR) || 0.15;
+  const tolls = Number(appSettings.roundTripTollsEUR) || 0;
+  const lowRate = Number(appSettings.lowHourlyRateEUR) || 20;
+  const highRate = Number(appSettings.highHourlyRateEUR) || 30;
+
+  const roundTripKm = distanceKm * 2 * roadFactor;
+  const travelHours = roundTripKm / speed;
+  const fuelCost = (roundTripKm * consumption / 100) * fuelPrice;
+  const travelCost = fuelCost + (roundTripKm * extraCost) + tolls;
+
+  const net = Math.round((amount - travelCost) * 100) / 100;
+  const totalHours = duration + travelHours;
+  const hourly = Math.round((net / Math.max(0.2, totalHours)) * 100) / 100;
+
+  document.querySelector('#simRoundTrip').textContent = (Math.round(roundTripKm * 10) / 10) + ' km';
+  document.querySelector('#simTravelCost').textContent = euro(travelCost);
+  document.querySelector('#simNet').textContent = euro(net);
+  document.querySelector('#simHourly').textContent = euro(hourly) + '/h';
+
+  const badge = document.querySelector('#simVerdictBadge');
+  if (hourly >= highRate) {
+    badge.innerHTML = '<span class="verdict-text verdict-tres-rentable">Verdict : Très rentable (au-dessus de ' + highRate + ' €/h)</span>';
+  } else if (hourly >= lowRate) {
+    badge.innerHTML = '<span class="verdict-text verdict-a-considerer">Verdict : À considérer (taux acceptable)</span>';
+  } else {
+    badge.innerHTML = '<span class="verdict-text verdict-peu-rentable">Verdict : Peu rentable (inférieur au seuil de ' + lowRate + ' €/h)</span>';
+  }
+}
+
+document.querySelector('#simCalcBtn').onclick = runSimulation;
+['#simDistanceKm', '#simDuration', '#simAmount'].forEach((sel) => {
+  document.querySelector(sel).addEventListener('input', runSimulation);
+});
+
+// MHT Parsing & JSON Import
+function parseMhtMissions(raw) {
+  const match = raw.match(/boundary="?([^"\r\n;]+)"?/i);
+  if (!match) throw new Error('Boundary MIME introuvable.');
+  const parts = raw.split('--' + match[1]);
+  let html = '';
+  for (const part of parts) {
+    const headEnd = part.search(/\r?\n\r?\n/);
+    if (headEnd < 0) continue;
+    const headers = part.slice(0, headEnd);
+    if (/content-type:\s*text\/html/i.test(headers)) {
+      html = part.slice(headEnd).replace(/[\r\n]+$/, '');
+      break;
+    }
+  }
+  if (!html) throw new Error('Partie HTML absente du fichier MHT.');
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const blocks = Array.from(doc.querySelectorAll('[id$="-geninfo"]'));
+  const month = { Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06', Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12' };
+  const out = [];
+
+  for (const info of blocks) {
+    const card = info.parentElement && info.parentElement.parentElement;
+    if (!card) continue;
+    const link = card.querySelector('a[href*="task_page"][href*="taskid="]');
+    if (!link) continue;
+    const u = new URL(link.href);
+    const taskId = u.searchParams.get('taskid');
+    if (!taskId) continue;
+
+    const dateNode = card.querySelector('[id$="-datetime"]');
+    const dateText = dateNode ? dateNode.innerText.trim() : '';
+    const dm = dateText.match(/(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2})/);
+    let scheduledAt = null;
+    if (dm && month[dm[2]]) scheduledAt = dm[3] + '-' + month[dm[2]] + '-' + dm[1].padStart(2, '0') + 'T' + dm[4] + ':' + dm[5] + ':00';
+
+    const spans = Array.from(info.querySelectorAll('span'));
+    const postal = spans.find((s) => s.classList.contains('ThemeGrid_MarginGutter') && /^\d{5}$/.test(s.textContent.trim()));
+    const durationSpan = spans.find((s) => s.classList.contains('ThemeGrid_MarginGutter') && /^\d{1,2}:\d{2}$/.test(s.textContent.trim()));
+    const pay = card.querySelector('span.paym');
+    const chip = info.querySelector('[id$="-chip_assembly"]');
+    const globe = card.querySelector('i.fa-globe');
+    const region = globe && globe.parentElement ? globe.parentElement.querySelector('span') : null;
+
+    const dur = durationSpan ? durationSpan.textContent.trim().split(':') : [];
+    const durationHours = dur.length === 2 ? (Number(dur[0]) + Number(dur[1]) / 60) : null;
+    const amount = pay ? Number(pay.textContent.replace(/[^\d,.-]/g, '').replace(',', '.')) : null;
+
+    out.push({
+      taskId,
+      title: chip ? chip.textContent.trim() : 'Mission de montage',
+      url: link.href,
+      scheduledAt,
+      durationHours,
+      amountEUR: Number.isFinite(amount) ? amount : null,
+      postcode: postal ? postal.textContent.trim() : null,
+      region: region ? region.textContent.trim() : null,
+      rawText: card.innerText.trim()
+    });
+  }
+  return out;
+}
+
+document.querySelector('#mhtFileInput').onchange = async function() {
+  const file = this.files && this.files[0];
+  if (!file) return;
+  const status = document.querySelector('#importStatus');
+  status.textContent = 'Analyse du fichier MHT…';
+  try {
+    const extracted = parseMhtMissions(await file.text());
+    if (!extracted.length) throw new Error('Aucune fiche mission détectée dans ce fichier.');
+    document.querySelector('#missionJson').value = JSON.stringify({ trigger: 'mht-import', missions: extracted }, null, 2);
+    status.textContent = extracted.length + ' mission(s) extraite(s). Saisis ton INGEST_TOKEN puis clique sur Valider.';
+  } catch (err) {
+    status.textContent = 'Erreur d’analyse MHT : ' + err.message;
+  }
+};
+
+document.querySelector('#importBtn').onclick = async function() {
+  const token = document.querySelector('#ingestToken').value.trim();
+  const status = document.querySelector('#importStatus');
+  const text = document.querySelector('#missionJson').value.trim();
+
+  if (!token) {
+    status.textContent = 'Veuillez saisir le jeton INGEST_TOKEN.';
+    return;
+  }
+  if (!text) {
+    status.textContent = 'Veuillez fournir des données JSON à importer.';
+    return;
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(text);
+    if (Array.isArray(payload)) payload = { trigger: 'manual', missions: payload };
+    if (!payload || !Array.isArray(payload.missions)) throw new Error('Le JSON doit comporter un tableau "missions".');
+  } catch (e) {
+    status.textContent = 'JSON invalide : ' + e.message;
+    return;
+  }
+
+  status.textContent = 'Importation en cours…';
+  try {
+    const res = await fetch('/api/ingest', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify(payload)
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error || ('HTTP ' + res.status));
+
+    status.textContent = result.accepted + ' mission(s) importée(s) avec succès !';
+    document.querySelector('#ingestToken').value = 'mission-radar-secret-token';
+    await refresh();
+    switchTab('tabMissions');
+  } catch (e) {
+    status.textContent = 'Échec de l’importation : ' + e.message;
+  }
+};
+
+document.querySelector('#refreshBtn').onclick = refresh;
+document.querySelector('#searchInput').oninput = render;
+document.querySelector('#sortSelect').onchange = render;
+
+loadSettings().then(() => {
+  refresh();
+  runSimulation();
+});
+</script>
+</body>
+</html>
