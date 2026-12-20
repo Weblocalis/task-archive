@@ -1,12 +1,49 @@
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
+async function cloudCoordinates(postcode, cache) {
+  if (!postcode || !/^\d{5}$/.test(String(postcode))) return null;
+  if (!cache.has(postcode)) cache.set(postcode, (async () => {
+    const response = await fetch("https://api-adresse.data.gouv.fr/search/?q=" + encodeURIComponent(postcode) + "&type=municipality&limit=1");
+    if (!response.ok) return null;
+    const data = await response.json();
+    const coordinates = data.features && data.features[0] && data.features[0].geometry && data.features[0].geometry.coordinates;
+    return coordinates ? { longitude: coordinates[0], latitude: coordinates[1] } : null;
+  })());
+  return cache.get(postcode);
+}
+function cloudDistanceKm(from, to) {
+  if (!from || !to) return null;
+  const rad = value => value * Math.PI / 180;
+  const dLat = rad(to.latitude - from.latitude), dLon = rad(to.longitude - from.longitude);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.latitude)) * Math.cos(rad(to.latitude)) * Math.sin(dLon / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+async function cloudScore(mission, env, cache) {
+  if (!env.HOME_POSTCODE || !mission.postcode) return mission;
+  const base = await cloudCoordinates(env.HOME_POSTCODE, cache);
+  const destination = await cloudCoordinates(String(mission.postcode), cache);
+  const distanceKm = cloudDistanceKm(base, destination);
+  const amount = Number(mission.amountEUR), duration = Number(mission.durationHours);
+  if (distanceKm === null || !Number.isFinite(amount) || !Number.isFinite(duration) || duration <= 0) {
+    return { ...mission, distanceKm, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
+  }
+  const roundTripKm = distanceKm * 1.3 * 2;
+  const travelHours = roundTripKm / 60;
+  const travelCost = roundTripKm * 0.35;
+  const netEUR = Math.round((amount - travelCost) * 100) / 100;
+  const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
+  const rankLabel = distanceKm > 100 ? "Trop éloignée" : effectiveHourlyEUR < 20 ? "Peu rentable" : effectiveHourlyEUR >= 30 ? "Très rentable" : "À considérer";
+  return { ...mission, distanceKm: Math.round(distanceKm * 10) / 10, roundTripKm: Math.round(roundTripKm * 10) / 10, estimatedTravelHours: Math.round(travelHours * 100) / 100, estimatedTravelCostEUR: Math.round(travelCost * 100) / 100, netEUR, effectiveHourlyEUR, score: Math.round(Math.max(0, effectiveHourlyEUR) * 2 - distanceKm * 0.15), rankLabel };
+}
 async function ingest(request, env) {
   if (!env.INGEST_TOKEN || request.headers.get("authorization") !== `Bearer ${env.INGEST_TOKEN}`) return json({ error: "Unauthorized" }, 401);
   let body; try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
   if (!Array.isArray(body.missions) || body.missions.length > 200) return json({ error: "missions must be an array (max 200)" }, 400);
   const now = new Date().toISOString();
-  const statements = body.missions.map((m) => {
+  const postcodeCache = new Map();
+  const scoredMissions = await Promise.all(body.missions.map((m) => cloudScore(m, env, postcodeCache)));
+  const statements = scoredMissions.map((m) => {
     if (!m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128) return null;
     const clean = Object.fromEntries(allowedFields.filter((k) => k in m).map((k) => [k, m[k]]));
     return env.DB.prepare("INSERT INTO missions (task_id, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at").bind(clean.taskId, JSON.stringify(clean), now);
