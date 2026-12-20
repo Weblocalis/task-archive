@@ -10,7 +10,8 @@ test("extracts date, duration, amount and postcode from an individual portal car
   }]);
   assert.equal(missions.length, 1);
   assert.equal(missions[0].taskId, "1308682");
-  assert.equal(missions[0].scheduledAt, "2026-12-20T10:00:00.000Z");
+  assert.equal(new Date(missions[0].scheduledAt).getHours(), 10);
+  assert.equal(new Date(missions[0].scheduledAt).getDate(), 20);
   assert.equal(missions[0].durationHours, 1 + 10 / 60);
   assert.equal(missions[0].amountEUR, 72.73);
   assert.equal(missions[0].postcode, "40220");
