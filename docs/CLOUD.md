@@ -14,13 +14,36 @@
 3. Définir les secrets: `npx wrangler secret put INGEST_TOKEN` et (si collecteur activé) `npx wrangler secret put COLLECTOR_URL`.
 4. Déployer: `npx wrangler deploy`.
 
-## Ingestion
+## Import manuel des missions
 
-Le Worker appelle `COLLECTOR_URL` par POST avec `Authorization: Bearer <INGEST_TOKEN>` et un JSON `{ "trigger": "scheduled 08:00", "scheduledAt": "..." }`. Le collecteur externe doit répondre avec un JSON `{ "trigger": "collecte", "missions": [...] }`; le Worker le valide puis l'enregistre dans D1. Les champs mission reconnus sont ceux du modèle d'extraction/scoring du dépôt. Le token n'est jamais embarqué dans l'interface. L'endpoint `/api/ingest` reste disponible pour l'ingestion directe sécurisée.
+Le dashboard propose un panneau d'import JSON. Il envoie les données à `/api/ingest` avec le Bearer token saisi dans le champ dédié. Le token n'est pas stocké dans le navigateur; le champ est vidé après un import réussi. Il faut configurer le secret Worker `INGEST_TOKEN`.
 
-## Point bloquant à lever avant une collecte pleinement autonome
+Pour calculer la distance et la rentabilité, configurez aussi la variable Worker `HOME_POSTCODE` (code postal de départ à 5 chiffres) dans Cloudflare > Worker > Settings > Variables and Secrets. Le calcul cloud utilise les mêmes hypothèses indicatives que le projet local : distance routière estimée × 1,3, aller-retour, 0,35 €/km, vitesse moyenne 60 km/h, seuil 20 €/h et rayon 100 km.
 
-Le portail TaskRabbit est derrière authentification et anti-bot. Le scaffold Worker ne contient **pas** de cookie/session utilisateur. La connexion Cloudflare via le navigateur TinyFish a échoué au contrôle de vérification; il n'est donc pas possible de provisionner la base ni de déployer depuis cette session. Il faut configurer un collecteur disposant d'une session portail autorisée, sans contourner l'anti-bot. La tâche cron et le dashboard sont en place côté code mais ne seront actifs qu'après déploiement et configuration du collecteur.
+Format d'import:
+
+```json
+{
+  "trigger": "manual",
+  "missions": [
+    {
+      "taskId": "identifiant-unique",
+      "title": "Montage de meubles",
+      "url": "https://...",
+      "scheduledAt": "2026-12-20T10:00:00.000Z",
+      "durationHours": 2,
+      "amountEUR": 80,
+      "postcode": "45000"
+    }
+  ]
+}
+```
+
+Chaque mission doit avoir un `taskId`; les autres données nécessaires au calcul sont la durée, le montant et le code postal. Le Worker enrichit ces données avant stockage D1. L'import accepte au maximum 200 missions par requête.
+
+## Collecte automatique
+
+Le Worker possède un cron, mais aucun collecteur cloud TaskRabbit n'est configuré. La politique d'utilisation acceptable de TaskRabbit interdit explicitement les scripts/robots de collecte automatisée: https://support.taskrabbit.com/hc/fr-fr/articles/46260475390107-Politique-d-utilisation-acceptable-de-la-Plateforme-Taskrabbit . Nous ne mettons donc pas en place de scraping non autorisé. Le cron ne récupère pas les missions; l'import manuel est la voie retenue.
 
 ## Confidentialité
 
