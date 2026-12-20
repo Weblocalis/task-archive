@@ -140,8 +140,12 @@ async function runCollection(config, label = "manuel") {
 async function main() {
   let config = await loadConfig();
   if (!config) config = await setup();
+  if (config.homePostcode && !config.homeCoordinates) {
+    config.homeCoordinates = await geocodePostcode(config.homePostcode);
+    if (config.homeCoordinates) await saveConfig(config);
+  }
   if (!config.portalUrl || !config.homePostcode || !config.homeCoordinates) {
-    throw new Error("Configuration incomplète. Relancez npm run schedule.");
+    throw new Error("Configuration incomplète. Relancez npm run schedule et vérifiez le code postal.");
   }
 
   console.log("\nMission Radar — collecteur programmé");
