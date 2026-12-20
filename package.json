@@ -12,6 +12,8 @@
     "build": "node --check server.js cloud/*.js",
     "start": "node server.js",
     "schedule": "node src/scheduler.js",
+    "collect:once": "node src/scheduler.js --once",
+    "collector": "node src/collector-server.js",
     "test": "node --test",
     "lint": "node --check server.js cloud/*.js src/*.js test/*.js",
     "cloud:dev": "npx wrangler dev",

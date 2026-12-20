@@ -199,7 +199,7 @@ export default {
     }
     ctx.waitUntil((async () => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
+      const timer = setTimeout(() => controller.abort(), 45000);
       try {
         const response = await fetch(env.COLLECTOR_URL, {
           method: "POST",

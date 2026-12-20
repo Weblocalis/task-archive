@@ -1,7 +1,10 @@
 {
-  "portalUrl": "https://example.com/portal/tasks",
+  "portalUrl": "https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board",
+  "portalWelcomeUrl": "https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome",
+  "portalEmail": "",
   "homePostcode": "45000",
   "homeCoordinates": null,
+  "timezone": "Europe/Paris",
   "schedule": [
     "08:00",
     "09:00",
@@ -10,6 +13,10 @@
     "16:00",
     "18:00"
   ],
+  "saveBoardMht": true,
+  "saveTaskMht": true,
+  "headless": true,
+  "ingestUrl": "",
   "scoring": {
     "costPerKmEUR": 0.35,
     "roadDistanceFactor": 1.3,
