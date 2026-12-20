@@ -1,0 +1,185 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import worker from "./cloud/worker.js";
+
+// Initialize SQLite database
+const dbDir = path.resolve(".data");
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
+}
+const dbPath = path.join(dbDir, "mission-radar.sqlite");
+const sqliteDb = new DatabaseSync(dbPath);
+
+// Execute initial schema
+try {
+  const migrationPath = path.resolve("cloud/migrations/0001_init.sql");
+  if (fs.existsSync(migrationPath)) {
+    const migration = fs.readFileSync(migrationPath, "utf8");
+    sqliteDb.exec(migration);
+  }
+  sqliteDb.exec(
+    "CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)"
+  );
+} catch (err) {
+  console.error("[Database] Initialization warning:", err.message);
+}
+
+class D1Statement {
+  constructor(db, sql, params = []) {
+    this.db = db;
+    this.sql = sql;
+    this.params = params;
+  }
+
+  bind(...params) {
+    return new D1Statement(this.db, this.sql, params);
+  }
+
+  async run() {
+    const stmt = this.db.prepare(this.sql);
+    const result = stmt.run(...this.params);
+    return { success: true, meta: result };
+  }
+
+  async first(column) {
+    const stmt = this.db.prepare(this.sql);
+    const row = stmt.get(...this.params);
+    if (!row) return null;
+    if (column && typeof column === "string") {
+      return row[column] ?? null;
+    }
+    return row;
+  }
+
+  async all() {
+    const stmt = this.db.prepare(this.sql);
+    const results = stmt.all(...this.params);
+    return { results: Array.isArray(results) ? results : [] };
+  }
+}
+
+class D1Database {
+  constructor(db) {
+    this.db = db;
+  }
+
+  prepare(sql) {
+    return new D1Statement(this.db, sql);
+  }
+
+  async batch(statements) {
+    this.db.exec("BEGIN TRANSACTION");
+    try {
+      const results = [];
+      for (const stmt of statements) {
+        if (stmt) {
+          results.push(await stmt.run());
+        }
+      }
+      this.db.exec("COMMIT");
+      return results;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async exec(sql) {
+    return this.db.exec(sql);
+  }
+}
+
+const env = {
+  DB: new D1Database(sqliteDb),
+  INGEST_TOKEN: process.env.INGEST_TOKEN || "mission-radar-secret-token",
+  HOME_POSTCODE: process.env.HOME_POSTCODE || "45000",
+  COLLECTION_SLOTS: process.env.COLLECTION_SLOTS || "08:00,09:00,10:00,14:00,16:00,18:00",
+  COLLECTOR_URL: process.env.COLLECTOR_URL || ""
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const host = req.headers.host || "localhost:3000";
+    const url = new URL(req.url || "/", `http://${host}`);
+
+    let bodyBuffer = null;
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const chunks = [];
+      for await (const chunk of req) {
+        chunks.push(chunk);
+      }
+      if (chunks.length > 0) {
+        bodyBuffer = Buffer.concat(chunks);
+      }
+    }
+
+    const headers = new Headers();
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (val !== undefined) {
+        if (Array.isArray(val)) {
+          for (const v of val) headers.append(key, v);
+        } else {
+          headers.set(key, val);
+        }
+      }
+    }
+
+    const webRequest = new Request(url.href, {
+      method: req.method,
+      headers,
+      body: bodyBuffer && bodyBuffer.length > 0 ? bodyBuffer : null,
+      duplex: "half"
+    });
+
+    const webResponse = await worker.fetch(webRequest, env);
+
+    res.statusCode = webResponse.status;
+    for (const [key, value] of webResponse.headers.entries()) {
+      res.setHeader(key, value);
+    }
+
+    const responseBuffer = await webResponse.arrayBuffer();
+    res.end(Buffer.from(responseBuffer));
+  } catch (error) {
+    console.error("[Server Error]", error);
+    res.statusCode = 500;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ error: error.message || "Internal Server Error" }));
+  }
+});
+
+// Setup scheduled trigger runner (every minute checks slot)
+let lastRunSlot = null;
+setInterval(async () => {
+  try {
+    const now = new Date();
+    const timeStr = new Intl.DateTimeFormat("fr-FR", {
+      timeZone: "Europe/Paris",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23"
+    }).format(now);
+    const dateStr = now.toISOString().slice(0, 10);
+    const slotKey = `${dateStr}_${timeStr}`;
+
+    const slots = (env.COLLECTION_SLOTS || "").split(",").map((s) => s.trim());
+    if (slots.includes(timeStr) && lastRunSlot !== slotKey) {
+      lastRunSlot = slotKey;
+      if (typeof worker.scheduled === "function") {
+        const dummyCtx = { waitUntil: (p) => p.catch((e) => console.error("[Cron]", e)) };
+        await worker.scheduled({ scheduledTime: now.getTime() }, env, dummyCtx);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler Error]", err);
+  }
+}, 30000);
+
+const PORT = 3000;
+const HOST = "0.0.0.0";
+
+server.listen(PORT, HOST, () => {
+  console.log(`Mission Radar server running at http://${HOST}:${PORT}`);
+});

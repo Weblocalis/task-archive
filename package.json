@@ -8,9 +8,12 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node src/cli.js",
+    "dev": "node server.js",
+    "build": "node --check server.js cloud/worker.js",
+    "start": "node server.js",
     "schedule": "node src/scheduler.js",
     "test": "node --test",
+    "lint": "node --check server.js cloud/worker.js src/*.js test/*.js",
     "cloud:dev": "npx wrangler dev",
     "cloud:deploy": "npx wrangler deploy",
     "cloud:migrate": "npx wrangler d1 migrations apply mission-radar --remote"

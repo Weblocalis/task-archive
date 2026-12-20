@@ -1,0 +1,8 @@
+{
+  "name": "TaskArchive — Mission Radar",
+  "description": "Mission Radar : archivage MHT programmé et classement des missions par rentabilité et proximité.",
+  "permissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
