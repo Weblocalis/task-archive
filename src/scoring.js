@@ -2,7 +2,9 @@ const GEOCODING_ENDPOINT = "https://api-adresse.data.gouv.fr/search/";
 
 export async function geocodePostcode(postcode) {
   if (!postcode) return null;
-  const response = await fetch(`${GEOCODING_ENDPOINT}?q=${encodeURIComponent(postcode)}&type=municipality&limit=1`);
+  const response = await fetch(`${GEOCODING_ENDPOINT}?q=${encodeURIComponent(postcode)}&type=municipality&limit=1`, {
+    signal: AbortSignal.timeout(5000)
+  });
   if (!response.ok) throw new Error(`Geocoding indisponible (HTTP ${response.status})`);
   const data = await response.json();
   const coordinates = data.features?.[0]?.geometry?.coordinates;

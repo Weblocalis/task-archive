@@ -3,17 +3,74 @@ import DASHBOARD from "./dashboard.js";
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
-async function cloudCoordinates(postcode, cache) {
-  if (!postcode || !/^\d{5}$/.test(String(postcode))) return null;
-  if (!cache.has(postcode)) cache.set(postcode, (async () => {
-    const response = await fetch("https://api-adresse.data.gouv.fr/search/?q=" + encodeURIComponent(postcode) + "&type=municipality&limit=1");
-    if (!response.ok) return null;
+const GEO_TIMEOUT_MS = 4000;
+const GEO_FAIL_TTL_MS = 60000;
+const GEO_CONCURRENCY = 6;
+const globalCoordsCache = new Map();
+const globalGeoFailCache = new Map();
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+async function fetchCoordinatesOnce(code) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEO_TIMEOUT_MS);
+  try {
+    const response = await fetch("https://api-adresse.data.gouv.fr/search/?q=" + encodeURIComponent(code) + "&type=municipality&limit=1", {
+      signal: controller.signal,
+      headers: { accept: "application/json" }
+    });
+    if (!response.ok) return { ok: false, retryable: response.status >= 500 || response.status === 429, coords: null };
     const data = await response.json();
     const coordinates = data.features && data.features[0] && data.features[0].geometry && data.features[0].geometry.coordinates;
-    return coordinates ? { longitude: coordinates[0], latitude: coordinates[1] } : null;
-  })());
-  return cache.get(postcode);
+    return { ok: true, retryable: false, coords: coordinates ? { longitude: coordinates[0], latitude: coordinates[1] } : null };
+  } catch (err) {
+    return { ok: false, retryable: true, coords: null, error: err };
+  } finally {
+    clearTimeout(timer);
+  }
 }
+
+async function cloudCoordinates(postcode, cache) {
+  const code = String(postcode || "").trim();
+  if (!code || !/^\d{5}$/.test(code)) return null;
+  if (globalCoordsCache.has(code)) return globalCoordsCache.get(code);
+  const failedAt = globalGeoFailCache.get(code);
+  if (failedAt && Date.now() - failedAt < GEO_FAIL_TTL_MS) return null;
+  if (cache && cache.has(code)) return cache.get(code);
+  const promise = (async () => {
+    let result = await fetchCoordinatesOnce(code);
+    if (!result.ok && result.retryable) {
+      await sleep(250);
+      result = await fetchCoordinatesOnce(code);
+    }
+    if (result.ok) {
+      globalGeoFailCache.delete(code);
+      if (result.coords) globalCoordsCache.set(code, result.coords);
+      return result.coords;
+    }
+    globalGeoFailCache.set(code, Date.now());
+    const reason = result.error && (result.error.cause && result.error.cause.code || result.error.message || result.error.name);
+    console.warn(`[Geocoding] Unavailable for ${code}${reason ? `: ${reason}` : ""}`);
+    return null;
+  })();
+  if (cache) cache.set(code, promise);
+  return promise;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  async function worker() {
+    while (nextIndex < items.length) {
+      const i = nextIndex++;
+      results[i] = await fn(items[i], i);
+    }
+  }
+  const count = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
+}
+
 function cloudDistanceKm(from, to) {
   if (!from || !to) return null;
   const rad = value => value * Math.PI / 180;
@@ -42,11 +99,22 @@ function validateSettings(input) {
   return settings;
 }
 async function cloudScore(mission, env, cache, settings) {
-  const postcode = settings.postcode || env.HOME_POSTCODE;
-  if (!postcode || !mission.postcode) return mission;
-  const base = await cloudCoordinates(postcode, cache);
-  const destination = await cloudCoordinates(String(mission.postcode), cache);
-  const straightDistance = cloudDistanceKm(base, destination);
+  const postcode = String(settings.postcode || env.HOME_POSTCODE || "").trim();
+  const destPostcode = String(mission.postcode || "").trim();
+  if (!postcode || !destPostcode) return mission;
+  let straightDistance = null;
+  if (postcode === destPostcode) {
+    straightDistance = 0;
+  } else {
+    const [base, destination] = await Promise.all([
+      cloudCoordinates(postcode, cache),
+      cloudCoordinates(destPostcode, cache)
+    ]);
+    straightDistance = cloudDistanceKm(base, destination);
+    if (straightDistance === null && Number.isFinite(Number(mission.distanceKm)) && mission.distanceKm !== null) {
+      return mission;
+    }
+  }
   const amount = Number(mission.amountEUR), duration = Number(mission.durationHours);
   if (straightDistance === null || !Number.isFinite(amount) || !Number.isFinite(duration) || duration <= 0) {
     return { ...mission, distanceKm: straightDistance, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
@@ -58,7 +126,7 @@ async function cloudScore(mission, env, cache, settings) {
   const travelCost = fuelCost + roundTripKm * settings.extraCostPerKmEUR + settings.roundTripTollsEUR;
   const netEUR = Math.round((amount - travelCost) * 100) / 100;
   const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
-  const missionDepartment = String(mission.postcode).slice(0,2);
+  const missionDepartment = destPostcode.slice(0,2);
   const allowed = settings.allowedDepartments.split(",").filter(Boolean);
   const outsideDepartment = allowed.length > 0 && !allowed.includes(missionDepartment);
   const rankLabel = outsideDepartment ? "Département non autorisé" : distanceKm > settings.maxDistanceKm ? "Hors rayon" : effectiveHourlyEUR < settings.lowHourlyRateEUR ? "Peu rentable" : effectiveHourlyEUR >= settings.highHourlyRateEUR ? "Très rentable" : "À considérer";
@@ -74,7 +142,7 @@ async function ingest(request, env) {
   const now = new Date().toISOString();
   const postcodeCache = new Map();
   const settings = await getSettings(env);
-  const scoredMissions = await Promise.all(body.missions.map((m) => cloudScore(m, env, postcodeCache, settings)));
+  const scoredMissions = await mapWithConcurrency(body.missions, GEO_CONCURRENCY, (m) => cloudScore(m, env, postcodeCache, settings));
   const statements = scoredMissions.map((m) => {
     if (!m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128) return null;
     const clean = Object.fromEntries(allowedFields.filter((k) => k in m).map((k) => [k, m[k]]));
@@ -100,11 +168,11 @@ export default {
     if (url.pathname === "/api/recalculate" && request.method === "POST") {
       const settings = await getSettings(env), cache = new Map();
       const { results = [] } = await env.DB.prepare("SELECT task_id, payload FROM missions LIMIT 200").all();
-      const statements = await Promise.all(results.map(async row => {
+      const statements = await mapWithConcurrency(results, GEO_CONCURRENCY, async row => {
         const mission = await cloudScore(JSON.parse(row.payload), env, cache, settings);
         const clean = Object.fromEntries(allowedFields.filter(k => k in mission).map(k => [k, mission[k]]));
         return env.DB.prepare("UPDATE missions SET payload = ?, updated_at = ? WHERE task_id = ?").bind(JSON.stringify(clean), new Date().toISOString(), row.task_id);
-      }));
+      });
       if (statements.length) await env.DB.batch(statements);
       return json({ recalculated: statements.length });
     }
@@ -130,12 +198,22 @@ export default {
       return;
     }
     ctx.waitUntil((async () => {
-      const response = await fetch(env.COLLECTOR_URL, { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() }) });
-      if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);
-      const payload = await response.text();
-      const internal = new Request("https://mission-radar.internal/api/ingest", { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: payload });
-      const result = await ingest(internal, env);
-      if (!result.ok) throw new Error(`Ingest HTTP ${result.status}`);
+      try {
+        const response = await fetch(env.COLLECTOR_URL, {
+          method: "POST",
+          signal: AbortSignal.timeout(15000),
+          headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" },
+          body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() })
+        });
+        if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);
+        const payload = await response.text();
+        const internal = new Request("https://mission-radar.internal/api/ingest", { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: payload });
+        const result = await ingest(internal, env);
+        if (!result.ok) throw new Error(`Ingest HTTP ${result.status}`);
+      } catch (err) {
+        const reason = err && (err.cause && err.cause.code || err.message || err.name);
+        console.warn(`[Scheduled] Collection ${time} failed: ${reason}`);
+      }
     })());
   }
 };
