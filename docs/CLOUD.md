@@ -14,9 +14,11 @@
 3. Définir les secrets: `npx wrangler secret put INGEST_TOKEN` et (si collecteur activé) `npx wrangler secret put COLLECTOR_URL`.
 4. Déployer: `npx wrangler deploy`.
 
-## Import manuel des missions
+## Import des missions depuis un MHT
 
-Le dashboard propose un panneau d'import JSON. Il envoie les données à `/api/ingest` avec le Bearer token saisi dans le champ dédié. Le token n'est pas stocké dans le navigateur; le champ est vidé après un import réussi. Il faut configurer le secret Worker `INGEST_TOKEN`.
+Le dashboard accepte les fichiers `.mht` / `.mhtml` enregistrés manuellement depuis le portail TaskRabbit. L'extraction HTML/MIME s'effectue dans le navigateur : identifiant TaskRabbit (`taskid`), titre, URL, date, durée, montant, code postal, région et texte brut de la fiche. Les missions extraites remplissent automatiquement le JSON d'aperçu ; l'utilisateur vérifie puis lance l'import sécurisé `/api/ingest` avec le Bearer token `INGEST_TOKEN`. Le token n'est pas stocké dans le navigateur et le champ est vidé après import réussi.
+
+L'import MHT ne télécharge pas automatiquement les pages du portail : il analyse les fichiers MHT que l'utilisateur fournit. Le Worker cron ne collecte pas les données TaskRabbit sans collecteur externe configuré.
 
 Pour calculer la distance et la rentabilité, configurez aussi la variable Worker `HOME_POSTCODE` (code postal de départ à 5 chiffres) dans Cloudflare > Worker > Settings > Variables and Secrets. Le calcul cloud utilise les mêmes hypothèses indicatives que le projet local : distance routière estimée × 1,3, aller-retour, 0,35 €/km, vitesse moyenne 60 km/h, seuil 20 €/h et rayon 100 km.
 
