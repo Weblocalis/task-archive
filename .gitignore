@@ -9,3 +9,7 @@ task-archive.config.json
 .env.*
 !.env.example
 .DS_Store
+
+# Local SQLite databases (never commit runtime data)
+.data/*.sqlite
+.data/*.sqlite-*
