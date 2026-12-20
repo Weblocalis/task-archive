@@ -151,7 +151,9 @@ async function ingest(request, env) {
     return env.DB.prepare("INSERT INTO missions (task_id, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at").bind(clean.taskId, JSON.stringify(clean), now);
   });
   if (statements.some((s) => !s)) return json({ error: "Every mission requires a valid taskId" }, 400);
-  await env.DB.batch(statements);
+  // Replace the database contents with this authenticated full snapshot atomically.
+  const deleteSnapshot = env.DB.prepare("DELETE FROM missions");
+  await env.DB.batch([deleteSnapshot, ...statements]);
   await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind(String(body.trigger || "ingest").slice(0,80), body.missions.length, now).run();
   return json({ accepted: body.missions.length, collectedAt: now });
 }
