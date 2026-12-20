@@ -198,10 +198,12 @@ export default {
       return;
     }
     ctx.waitUntil((async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
       try {
         const response = await fetch(env.COLLECTOR_URL, {
           method: "POST",
-          signal: AbortSignal.timeout(15000),
+          signal: controller.signal,
           headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" },
           body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() })
         });
@@ -213,6 +215,8 @@ export default {
       } catch (err) {
         const reason = err && (err.cause && err.cause.code || err.message || err.name);
         console.warn(`[Scheduled] Collection ${time} failed: ${reason}`);
+      } finally {
+        clearTimeout(timer);
       }
     })());
   }
