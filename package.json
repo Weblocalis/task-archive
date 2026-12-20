@@ -1,14 +1,15 @@
 {
   "name": "task-archive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
-  "description": "Archive des pages web au format MHTML avec Chromium et Playwright.",
+  "description": "Mission Radar : archivage MHT programmé et classement des missions par rentabilité et proximité.",
   "type": "module",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "start": "node src/cli.js"
+    "start": "node src/cli.js",
+    "schedule": "node src/scheduler.js"
   },
   "dependencies": {
     "playwright": "^1.57.0"
