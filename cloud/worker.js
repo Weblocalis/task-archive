@@ -40,7 +40,14 @@ export default {
       await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, new Date(event.scheduledTime).toISOString()).run();
       return;
     }
-    ctx.waitUntil((async () => {\n      const response = await fetch(env.COLLECTOR_URL, { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() }) });\n      if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);\n      const payload = await response.text();\n      const internal = new Request("https://mission-radar.internal/api/ingest", { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: payload });\n      const result = await ingest(internal, env);\n      if (!result.ok) throw new Error(`Ingest HTTP ${result.status}`);\n    })());
+    ctx.waitUntil((async () => {
+      const response = await fetch(env.COLLECTOR_URL, { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() }) });
+      if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);
+      const payload = await response.text();
+      const internal = new Request("https://mission-radar.internal/api/ingest", { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: payload });
+      const result = await ingest(internal, env);
+      if (!result.ok) throw new Error(`Ingest HTTP ${result.status}`);
+    })());
   }
 };
 const DASHBOARD = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mission Radar</title><style>
