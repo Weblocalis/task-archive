@@ -167,72 +167,314 @@ function collectStructuredPortalMissions() {
   return out;
 }
 
-export async function waitForMissionBoard(page, timeoutMs = 15000) {
+const BOARD_MISSION_SELECTOR = 'a[href*="taskid="], [id$="-geninfo"], [id$="single_task_link"], [id$="batch_task_link"]';
+const BOARD_EMPTY_SELECTOR = '[id$="board_no_tasks"]';
+const BOARD_LOADING_SELECTOR = '[id$="board_loading"]';
+const BOARD_CHROME_SELECTOR = '[id$="filters_row"], [id$="Dropdown1"]';
+const WELCOME_EMAIL_SELECTOR = 'input[id$="Input_email"]:visible, input[type="email"]:visible, input[name*="email" i]:visible, input[id*="email" i]:visible, input[placeholder*="email" i]:visible, input[placeholder*="mail" i]:visible';
+const WELCOME_ERROR_SELECTOR = '[id$="country"]:visible, .feedback-message-text:visible';
+
+function isBoardUrl(rawUrl) {
+  return /\/board(?:[/?#]|$)/i.test(String(rawUrl || ""));
+}
+
+function isWelcomeUrl(rawUrl) {
+  return /\/welcome(?:[/?#]|$)/i.test(String(rawUrl || ""));
+}
+
+async function safeCount(locator) {
   try {
-    await page.waitForSelector('a[href*="taskid="], [id$="-geninfo"]', { timeout: timeoutMs });
-    return true;
+    return await locator.count();
+  } catch {
+    return 0;
+  }
+}
+
+async function safeIsVisible(locator) {
+  try {
+    if ((await safeCount(locator)) === 0) return false;
+    return await locator.first().isVisible();
   } catch {
     return false;
   }
 }
 
+async function safeText(locator, maxLen = 180) {
+  try {
+    if ((await safeCount(locator)) === 0) return "";
+    const txt = await locator.first().textContent();
+    return String(txt || "").replace(/\s+/g, " ").trim().slice(0, maxLen);
+  } catch {
+    return "";
+  }
+}
+
+export async function inspectBoardState(page) {
+  const url = String(page.url() || "");
+  const onBoardUrl = isBoardUrl(url);
+  const onWelcomeUrl = isWelcomeUrl(url);
+
+  const missionCount = await safeCount(page.locator(BOARD_MISSION_SELECTOR));
+  const hasMissions = missionCount > 0;
+  const hasNoTasks = await safeIsVisible(page.locator(BOARD_EMPTY_SELECTOR));
+  const loading = await safeIsVisible(page.locator(BOARD_LOADING_SELECTOR));
+  const hasBoardChrome = await safeIsVisible(page.locator(BOARD_CHROME_SELECTOR));
+  const welcomeErrorText = onWelcomeUrl ? await safeText(page.locator(WELCOME_ERROR_SELECTOR)) : "";
+
+  const confirmed = hasMissions || hasNoTasks || (onBoardUrl && hasBoardChrome && !loading);
+  const status = hasMissions
+    ? "missions"
+    : hasNoTasks
+      ? "empty-board"
+      : (onBoardUrl && hasBoardChrome && !loading)
+        ? "board-chrome"
+        : loading
+          ? "loading"
+          : onWelcomeUrl
+            ? "welcome"
+            : "unknown";
+
+  return {
+    url,
+    onBoardUrl,
+    onWelcomeUrl,
+    missionCount,
+    hasMissions,
+    hasNoTasks,
+    loading,
+    hasBoardChrome,
+    welcomeErrorText,
+    confirmed,
+    status
+  };
+}
+
+export async function waitForBoardReady(page, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let chromeSeenAt = 0;
+
+  while (true) {
+    const state = await inspectBoardState(page);
+    if (state.hasMissions || state.hasNoTasks) {
+      return state;
+    }
+    if (state.onBoardUrl && state.hasBoardChrome && !state.loading) {
+      if (!chromeSeenAt) chromeSeenAt = Date.now();
+      // Give cards or board_no_tasks a brief settle window after loading finishes
+      if (Date.now() - chromeSeenAt >= 1200 || Date.now() >= deadline) {
+        return state;
+      }
+    } else {
+      chromeSeenAt = 0;
+    }
+    if (Date.now() >= deadline) {
+      return state;
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+export async function waitForMissionBoard(page, timeoutMs = 15000) {
+  const state = await waitForBoardReady(page, timeoutMs);
+  return state.confirmed;
+}
+
+async function resolveLoginSubmitButton(page) {
+  const candidates = [
+    {
+      name: "welcome-arrow-primary",
+      locator: page.locator('button.btn.btn-primary:visible').filter({ hasText: /^\s*→\s*$/ }).first()
+    },
+    {
+      name: "welcome-faq-container-button",
+      locator: page.locator('[id$="faq"] button.btn-primary:visible, [id$="faq"] button:visible').first()
+    },
+    {
+      name: "text-label-button",
+      locator: page
+        .locator('button:visible, [role="button"]:visible')
+        .filter({ hasText: /→|➜|contin|connex|login|sign\s*in|enter|valider|submit|suiv|next|ok|acc[eé]der/i })
+        .filter({ hasNotText: /task\s*portal/i })
+        .first()
+    },
+    {
+      name: "input-submit",
+      locator: page.locator('input[type="submit"]:visible').first()
+    },
+    {
+      name: "button-submit",
+      locator: page.locator('button[type="submit"]:visible').first()
+    }
+  ];
+
+  for (const candidate of candidates) {
+    if ((await safeCount(candidate.locator)) > 0) {
+      const label = await safeText(candidate.locator, 40);
+      return { ...candidate, label };
+    }
+  }
+  return null;
+}
+
 export async function tryEmailOnlyLogin(page, email, targetBoardUrl) {
-  if (!email) return { attempted: false, reason: "no-email-configured" };
+  if (!email) return { attempted: false, authenticated: false, reason: "no-email-configured" };
 
   // Safety guard: never submit forms on a task detail page.
   if (isTaskDetailUrl(page.url())) {
-    return { attempted: false, reason: "blocked-on-task-page" };
+    return { attempted: false, authenticated: false, reason: "blocked-on-task-page" };
   }
 
   // Avoid submitting anything if a password field is present.
-  const passwordCount = await page.locator('input[type="password"]:visible').count();
+  const passwordCount = await safeCount(page.locator('input[type="password"]:visible'));
   if (passwordCount > 0) {
-    return { attempted: false, reason: "password-required" };
+    return { attempted: false, authenticated: false, reason: "password-required" };
   }
 
-  const emailLocator = page.locator(
-    'input[type="email"]:visible, input[name*="email" i]:visible, input[id*="email" i]:visible, input[placeholder*="email" i]:visible, input[placeholder*="mail" i]:visible'
-  ).first();
-
+  // OutSystems welcome screen sets is_prod=true asynchronously after Config_is_production_flag.
+  const emailLocator = page.locator(WELCOME_EMAIL_SELECTOR).first();
   try {
-    await emailLocator.waitFor({ state: "visible", timeout: 6000 });
+    await emailLocator.waitFor({ state: "visible", timeout: 12000 });
   } catch {
-    return { attempted: false, reason: "no-email-field" };
+    const devBannerVisible = await safeIsVisible(page.locator('[id$="dev_signin"]:visible'));
+    console.warn(`[Auth] Champ e-mail non visible sur ${page.url()} (bannière dev visible : ${devBannerVisible})`);
+    return { attempted: false, authenticated: false, reason: "no-email-field", finalUrl: page.url() };
   }
+
+  // Wait briefly if input is disabled during hydration.
+  try {
+    await emailLocator.waitFor({ state: "attached", timeout: 3000 });
+  } catch {}
 
   await emailLocator.fill(email);
-
-  const labelPattern = /contin|connex|login|sign\s*in|enter|valider|submit|suiv|next|ok|acc[eé]der/i;
-  const buttonSubmit = page.locator('button:visible, [role="button"]:visible').filter({ hasText: labelPattern }).first();
-  const inputSubmit = page.locator('input[type="submit"]:visible').first();
-  const anySubmit = page.locator('button[type="submit"]:visible').first();
-
-  if ((await buttonSubmit.count()) > 0) {
-    await buttonSubmit.click();
-  } else if ((await inputSubmit.count()) > 0) {
-    await inputSubmit.click();
-  } else if ((await anySubmit.count()) > 0) {
-    await anySubmit.click();
-  } else {
-    await emailLocator.press("Enter");
+  // Ensure React/OutSystems bound the value without logging the email itself.
+  const currentValueLength = typeof emailLocator.inputValue === "function"
+    ? String(await emailLocator.inputValue()).trim().length
+    : email.trim().length;
+  if (currentValueLength === 0 && typeof emailLocator.type === "function") {
+    await emailLocator.type(email, { delay: 10 });
   }
+
+  const submitMatch = await resolveLoginSubmitButton(page);
+  let submitMethod = "enter-fallback";
+  let buttonLabel = "";
+  let buttonEnabled = null;
+  let verificationHttpStatus = null;
+
+  // Listen (read-only) for the OutSystems verification action status without inspecting payload/email.
+  const responseHandler = (response) => {
+    const resUrl = response.url();
+    if (/Welcome_User_Verification/i.test(resUrl)) {
+      verificationHttpStatus = response.status();
+    }
+  };
+  const canListenResponse = typeof page.on === "function" && typeof page.off === "function";
+  if (canListenResponse) page.on("response", responseHandler);
 
   try {
-    await page.waitForLoadState("networkidle", { timeout: 15000 });
-  } catch {
-    // Dynamic OutSystems portals may keep long-lived requests open.
-  }
-  await page.waitForTimeout(1500);
+    if (submitMatch) {
+      submitMethod = submitMatch.name;
+      buttonLabel = submitMatch.label;
+      buttonEnabled = typeof submitMatch.locator.isEnabled === "function"
+        ? await submitMatch.locator.isEnabled().catch(() => true)
+        : true;
 
-  let boardVisible = await waitForMissionBoard(page, 8000);
-  if (!boardVisible && targetBoardUrl && !page.url().includes("/board")) {
-    await page.goto(targetBoardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-    await page.waitForTimeout(1200);
-    boardVisible = await waitForMissionBoard(page, 10000);
-  }
+      if (!buttonEnabled && typeof submitMatch.locator.waitFor === "function") {
+        // Wait briefly in case OutSystems enables the button after validation
+        const waitEnd = Date.now() + 3000;
+        while (Date.now() < waitEnd && !buttonEnabled) {
+          await new Promise((r) => setTimeout(r, 200));
+          buttonEnabled = await submitMatch.locator.isEnabled().catch(() => true);
+        }
+      }
 
-  return { attempted: true, authenticated: boardVisible, reason: boardVisible ? "ok" : "board-not-visible-after-login" };
+      console.log(`[Auth] Soumission via bouton "${buttonLabel || submitMethod}" (sélecteur: ${submitMethod}, actif: ${buttonEnabled})`);
+      if (!buttonEnabled) {
+        return {
+          attempted: false,
+          authenticated: false,
+          reason: "submit-button-disabled",
+          submitMethod,
+          buttonLabel,
+          finalUrl: page.url()
+        };
+      }
+      await submitMatch.locator.click();
+    } else {
+      console.warn("[Auth] Aucun bouton de connexion ciblé — repli sur touche Entrée.");
+      await emailLocator.press("Enter");
+    }
+
+    // Poll for SPA navigation to /board, visible error message, or board elements.
+    const pollDeadline = Date.now() + 18000;
+    let portalError = "";
+    let boardState = null;
+
+    while (Date.now() < pollDeadline) {
+      boardState = await inspectBoardState(page);
+      if (boardState.onBoardUrl || boardState.hasMissions || boardState.hasNoTasks || boardState.loading) {
+        break;
+      }
+      if (boardState.welcomeErrorText) {
+        portalError = boardState.welcomeErrorText;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+
+    if (verificationHttpStatus !== null) {
+      console.log(`[Auth] Vérification portail HTTP ${verificationHttpStatus} (sans détail sensible).`);
+    }
+
+    if (portalError) {
+      console.error(`[Auth] Message du portail après soumission : ${portalError}`);
+      return {
+        attempted: true,
+        authenticated: false,
+        reason: "portal-rejected-email",
+        submitMethod,
+        buttonLabel,
+        verificationHttpStatus,
+        portalError,
+        finalUrl: page.url()
+      };
+    }
+
+    // Wait for board hydration/data fetch only if navigation or board elements started.
+    if (!boardState || boardState.onBoardUrl || boardState.loading || boardState.hasMissions || boardState.hasNoTasks) {
+      boardState = await waitForBoardReady(page, 18000);
+    }
+
+    // Only navigate manually to /board if we aren't already there and OutSystems didn't show an error.
+    if (!boardState.confirmed && targetBoardUrl && !isBoardUrl(page.url()) && !isWelcomeUrl(page.url())) {
+      await page.goto(targetBoardUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+      try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
+      boardState = await waitForBoardReady(page, 15000);
+    }
+
+    if (!boardState.confirmed) {
+      const diagError = boardState.welcomeErrorText ? ` | message portail: ${boardState.welcomeErrorText}` : "";
+      console.warn(
+        `[Auth] Diagnostic post-clic — url: ${boardState.url} | état: ${boardState.status} | loading: ${boardState.loading} | filters: ${boardState.hasBoardChrome} | noTasks: ${boardState.hasNoTasks} | missions: ${boardState.missionCount}${diagError}`
+      );
+    }
+
+    const reason = boardState.confirmed
+      ? (boardState.hasMissions ? "ok" : boardState.hasNoTasks ? "ok-empty-board" : "ok-board-chrome")
+      : (boardState.onWelcomeUrl ? "stayed-on-welcome" : "board-not-visible-after-login");
+
+    return {
+      attempted: true,
+      authenticated: boardState.confirmed,
+      reason,
+      submitMethod,
+      buttonLabel,
+      verificationHttpStatus,
+      boardStatus: boardState.status,
+      finalUrl: boardState.url
+    };
+  } finally {
+    if (canListenResponse) page.off("response", responseHandler);
+  }
 }
 
 export async function captureMhtml(context, page, targetPath) {
@@ -340,27 +582,36 @@ export async function collectPortalMissions(config, options = {}) {
     console.log(`[Portail] Portail accessible (HTTP ${statusCode ?? "ok"})`);
 
     try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(1000);
 
-    let boardReady = await waitForMissionBoard(page, 6000);
+    // Wait briefly to let board either load or redirect client-side to /welcome
+    let boardState = await inspectBoardState(page);
+    if (!boardState.confirmed && !boardState.onWelcomeUrl) {
+      boardState = await waitForBoardReady(page, 8000);
+    }
+
+    let boardReady = boardState.confirmed;
     let authStatus = "not-required";
 
     if (boardReady) {
-      console.log("[Auth] Aucune connexion requise (tableau déjà accessible).");
+      console.log(`[Auth] Aucune connexion requise (tableau déjà accessible, état : ${boardState.status}).`);
     } else if (config.portalEmail) {
-      console.log("[Auth] Tableau non visible — tentative d'authentification par e-mail uniquement...");
+      console.log(`[Auth] Tableau non visible (URL : ${boardState.url}, état : ${boardState.status}) — tentative d'authentification par e-mail uniquement...`);
       let loginResult = await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
-      if (!loginResult.attempted && config.portalWelcomeUrl && page.url() !== config.portalWelcomeUrl) {
+      if (!loginResult.attempted && config.portalWelcomeUrl && !isWelcomeUrl(page.url())) {
         console.log(`[Portail] Navigation vers la page d'accueil ${config.portalWelcomeUrl}`);
         await page.goto(config.portalWelcomeUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
         try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
-        await page.waitForTimeout(1500);
         loginResult = await tryEmailOnlyLogin(page, config.portalEmail, boardUrl);
       }
-      boardReady = Boolean(loginResult.authenticated) || (await waitForMissionBoard(page, 8000));
+
+      const skipExtraWait = ["portal-rejected-email", "submit-button-disabled", "stayed-on-welcome"].includes(loginResult.reason);
+      boardState = skipExtraWait ? await inspectBoardState(page) : await waitForBoardReady(page, 8000);
+      boardReady = Boolean(loginResult.authenticated) || boardState.confirmed;
+
       if (boardReady) {
-        authStatus = "authenticated";
-        console.log("[Auth] Authentification réussie (e-mail uniquement).");
+        authStatus = boardState.hasMissions ? "authenticated" : "authenticated-empty";
+        console.log(`[Auth] Authentification réussie (e-mail uniquement, état tableau : ${boardState.status}).`);
       } else {
         authStatus = `failed:${loginResult.reason || "unknown"}`;
         console.error(`[Auth] Authentification non confirmée (${loginResult.reason || "inconnu"}) — URL actuelle : ${page.url()}`);
@@ -385,16 +636,16 @@ export async function collectPortalMissions(config, options = {}) {
       missions = extractMissions(cards);
     }
 
-    if (!missions.length) {
-      const msg = boardReady
-        ? "Aucune mission détectée sur la page du portail."
-        : "Accès au tableau des missions non confirmé. Vérifie PORTAL_EMAIL ou l'archive diagnostic MHT.";
+    if (!missions.length && !boardReady) {
+      const msg = "Accès au tableau des missions non confirmé. Vérifie PORTAL_EMAIL ou l'archive diagnostic MHT.";
       console.error(`[Collecte] Échec : ${msg}`);
       throw new Error(msg);
     }
 
     let taskArchivesCreated = 0;
-    if (saveTaskMht) {
+    if (!missions.length && boardReady) {
+      console.log("[Collecte] Tableau authentifié confirmé, mais aucune mission disponible actuellement (0 mission).");
+    } else if (saveTaskMht) {
       for (const mission of missions) {
         if (!mission.url || !isTaskDetailUrl(mission.url)) continue;
         try {
@@ -431,6 +682,7 @@ export async function collectPortalMissions(config, options = {}) {
       collectedAt,
       trigger,
       authStatus,
+      boardStatus: boardState.status,
       boardUrl,
       boardArchive,
       missionCount: missions.length,
@@ -443,7 +695,10 @@ export async function collectPortalMissions(config, options = {}) {
 
     let ingestStatus = { skipped: true, reason: "not-configured" };
     if (options.pushToIngest !== false && ingestUrl) {
-      if (!ingestToken) {
+      if (!missions.length) {
+        ingestStatus = { skipped: true, reason: "no-missions" };
+        console.log("[Ingestion] Ignorée (tableau authentifié vide : 0 mission à transmettre).");
+      } else if (!ingestToken) {
         ingestStatus = { skipped: true, reason: "no-ingest-token" };
         console.error(`[Ingestion] Ignorée : INGEST_TOKEN manquant pour ${ingestUrl}`);
       } else {
@@ -463,6 +718,7 @@ export async function collectPortalMissions(config, options = {}) {
       trigger,
       collectedAt,
       authStatus,
+      boardStatus: boardState.status,
       boardArchive,
       reportPath: `reports/missions-${stamp}.json`,
       archivesCreated: taskArchivesCreated,
