@@ -16,7 +16,7 @@
 
 ## Ingestion
 
-Le collecteur autorisé POST vers `/api/ingest` avec `Authorization: Bearer <INGEST_TOKEN>` et un JSON `{ "trigger": "collecte", "missions": [...] }`. Les champs mission reconnus sont les champs d'extraction/scoring du dépôt. Le token n'est jamais embarqué dans l'interface.
+Le Worker appelle `COLLECTOR_URL` par POST avec `Authorization: Bearer <INGEST_TOKEN>` et un JSON `{ "trigger": "scheduled 08:00", "scheduledAt": "..." }`. Le collecteur externe doit répondre avec un JSON `{ "trigger": "collecte", "missions": [...] }`; le Worker le valide puis l'enregistre dans D1. Les champs mission reconnus sont ceux du modèle d'extraction/scoring du dépôt. Le token n'est jamais embarqué dans l'interface. L'endpoint `/api/ingest` reste disponible pour l'ingestion directe sécurisée.
 
 ## Point bloquant à lever avant une collecte pleinement autonome
 
