@@ -4,7 +4,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { collectMissionCards, extractMissions } from "./mission-extractor.js";
-import { rankMissions } from "./scoring.js";
+import { geocodePostcode, rankMissions } from "./scoring.js";
 
 const CONFIG_PATH = path.resolve("task-archive.config.json");
 const PROFILE_PATH = path.resolve(".task-archive-profile");
@@ -32,6 +32,10 @@ function safeFilename(value) {
     .replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 100) || "task";
 }
 
+async function saveConfig(config) {
+  await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf8");
+}
+
 async function loadConfig() {
   try {
     return { ...DEFAULT_CONFIG, ...JSON.parse(await readFile(CONFIG_PATH, "utf8")) };
@@ -54,6 +58,9 @@ async function setup() {
   const homePostcode = (await rl.question("Code postal de départ (pour estimer la distance) : ")).trim();
   if (!/^\d{5}$/.test(homePostcode)) throw new Error("Un code postal français à 5 chiffres est attendu.");
 
+  const homeCoordinates = await geocodePostcode(homePostcode);
+  if (!homeCoordinates) throw new Error("Impossible de géolocaliser ce code postal via la base d'adresses française.");
+
   const context = await chromium.launchPersistentContext(PROFILE_PATH, { headless: false, viewport: { width: 1440, height: 900 } });
   try {
     const page = context.pages()[0] ?? await context.newPage();
@@ -64,8 +71,8 @@ async function setup() {
     await context.close();
   }
 
-  const config = { ...DEFAULT_CONFIG, portalUrl: parsed.href, homePostcode };
-  await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf8");
+  const config = { ...DEFAULT_CONFIG, portalUrl: parsed.href, homePostcode, homeCoordinates };
+  await saveConfig(config);
   console.log(`Configuration sauvegardée dans ${CONFIG_PATH}.\n`);
   return config;
 }
@@ -130,22 +137,12 @@ async function runCollection(config, label = "manuel") {
   }
 }
 
-function nextDelay(schedule) {
-  const now = new Date();
-  const next = schedule.map((time) => {
-    const [hours, minutes] = time.split(":").map(Number);
-    const date = new Date(now);
-    date.setHours(hours, minutes, 0, 0);
-    if (date <= now) date.setDate(date.getDate() + 1);
-    return date;
-  }).sort((a, b) => a - b)[0];
-  return Math.max(1000, next.getTime() - now.getTime());
-}
-
 async function main() {
   let config = await loadConfig();
   if (!config) config = await setup();
-  if (!config.portalUrl || !config.homePostcode) throw new Error("Configuration incomplète. Relancez npm run schedule.");
+  if (!config.portalUrl || !config.homePostcode || !config.homeCoordinates) {
+    throw new Error("Configuration incomplète. Relancez npm run schedule.");
+  }
 
   console.log("\nMission Radar — collecteur programmé");
   console.log(`Horaires : ${config.schedule.join(", ")} (heure locale de cet appareil)`);
@@ -154,11 +151,14 @@ async function main() {
 
   await runCollection(config, "démarrage");
   let running = false;
+  const completedSlots = new Set();
   const tick = async () => {
     const now = new Date();
     const current = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    if (config.schedule.includes(current) && !running) {
+    const slotKey = `${now.toLocaleDateString("fr-CA")}-${current}`;
+    if (config.schedule.includes(current) && !running && !completedSlots.has(slotKey)) {
       running = true;
+      completedSlots.add(slotKey);
       try { await runCollection(config, `planifié ${current}`); }
       catch (error) { console.error(`Collecte ${current} échouée: ${error.message}`); }
       finally { running = false; }
