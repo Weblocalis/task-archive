@@ -15,6 +15,7 @@
   ],
   "vars": {
     "COLLECTION_SLOTS": "08:00,09:00,10:00,14:00,16:00,18:00",
-    "HOME_POSTCODE": "45000"
+    "HOME_POSTCODE": "45000",
+    "PORTAL_EMAIL": "meublesphere@gmail.com"
   }
 }
