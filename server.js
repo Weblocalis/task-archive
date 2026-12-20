@@ -95,7 +95,7 @@ const env = {
   DB: new D1Database(sqliteDb),
   INGEST_TOKEN: process.env.INGEST_TOKEN || "mission-radar-secret-token",
   HOME_POSTCODE: process.env.HOME_POSTCODE || "45000",
-  COLLECTION_SLOTS: process.env.COLLECTION_SLOTS || "08:00,09:00,10:00,14:00,16:00,18:00",
+  COLLECTION_SLOTS: process.env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00",
   COLLECTOR_URL: process.env.COLLECTOR_URL || ""
 };
 
@@ -165,7 +165,7 @@ setInterval(async () => {
     const slotKey = `${dateStr}_${timeStr}`;
 
     const slots = (env.COLLECTION_SLOTS || "").split(",").map((s) => s.trim());
-    if (slots.includes(timeStr) && lastRunSlot !== slotKey) {
+    if (env.COLLECTOR_URL && slots.includes(timeStr) && lastRunSlot !== slotKey) {
       lastRunSlot = slotKey;
       if (typeof worker.scheduled === "function") {
         const dummyCtx = { waitUntil: (p) => p.catch((e) => console.error("[Cron]", e)) };

@@ -12,8 +12,10 @@ on:
           - "false"
         default: "true"
   schedule:
-    # Déclenche sur les heures UTC couvrant 08:00, 09:00, 10:00, 14:00, 16:00 et 18:00 Europe/Paris (hiver CET UTC+1 et été CEST UTC+2)
-    - cron: "0 6,7,8,9,12,13,14,15,16,17 * * *"
+    # Matin : toutes les 15 min sur 06:00-10:45 UTC (couvre 08:00-12:00 Europe/Paris été CEST UTC+2 et hiver CET UTC+1)
+    - cron: "*/15 6-10 * * *"
+    # Après-midi : toutes les heures sur 11:00-17:00 UTC (couvre 12:00-18:00 Europe/Paris été CEST et hiver CET, sans chevauchement avec 06-10 UTC)
+    - cron: "0 11-17 * * *"
 
 permissions:
   contents: read
@@ -32,7 +34,7 @@ jobs:
       - name: Vérifier le créneau horaire Europe/Paris
         id: slot
         env:
-          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,09:00,10:00,14:00,16:00,18:00' }}
+          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00' }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -40,15 +42,20 @@ jobs:
             echo "[Planification] Exécution manuelle autorisée."
             exit 0
           fi
-          PARIS_HOUR="$(TZ=Europe/Paris date +%H)"
+          PARIS_TIME="$(TZ=Europe/Paris date +%H:%M)"
+          PARIS_HOUR="${PARIS_TIME%%:*}"
+          PARIS_MIN="${PARIS_TIME##*:}"
+          BUCKET_MIN=$(( (10#$PARIS_MIN / 15) * 15 ))
+          PARIS_SLOT="$(printf '%s:%02d' "$PARIS_HOUR" "$BUCKET_MIN")"
           SLOTS="$(printf '%s' "$COLLECTION_SLOTS" | tr -d '[:space:]')"
-          MATCH="$(echo ",$SLOTS," | grep -q ",${PARIS_HOUR}:00," && echo "true" || echo "false")"
+          MATCH="$(echo ",$SLOTS," | grep -q ",${PARIS_SLOT}," && echo "true" || echo "false")"
           echo "run=$MATCH" >> "$GITHUB_OUTPUT"
-          echo "paris_hour=$PARIS_HOUR" >> "$GITHUB_OUTPUT"
+          echo "paris_time=$PARIS_TIME" >> "$GITHUB_OUTPUT"
+          echo "paris_slot=$PARIS_SLOT" >> "$GITHUB_OUTPUT"
           if [ "$MATCH" = "true" ]; then
-            echo "[Planification] Créneau Europe/Paris ${PARIS_HOUR}:00 actif."
+            echo "[Planification] Créneau Europe/Paris ${PARIS_SLOT} actif (heure réelle : ${PARIS_TIME})."
           else
-            echo "[Planification] Heure Europe/Paris ${PARIS_HOUR}:00 hors créneaux ($SLOTS) — exécution ignorée."
+            echo "[Planification] Créneau Europe/Paris ${PARIS_SLOT} hors planification ($SLOTS) — exécution ignorée (heure réelle : ${PARIS_TIME})."
           fi
 
       - name: Récupérer le dépôt
@@ -111,7 +118,7 @@ jobs:
           PORTAL_URL: ${{ vars.PORTAL_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board' }}
           PORTAL_WELCOME_URL: ${{ vars.PORTAL_WELCOME_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome' }}
           HOME_POSTCODE: ${{ vars.HOME_POSTCODE || '45000' }}
-          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,09:00,10:00,14:00,16:00,18:00' }}
+          COLLECTION_SLOTS: ${{ vars.COLLECTION_SLOTS || '08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00' }}
           TIMEZONE: Europe/Paris
           SAVE_BOARD_MHT: ${{ vars.SAVE_BOARD_MHT || 'true' }}
           SAVE_TASK_MHT: ${{ inputs.save_task_mht || vars.SAVE_TASK_MHT || 'true' }}

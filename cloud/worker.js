@@ -195,7 +195,7 @@ export default {
   },
   async scheduled(event, env, ctx) {
     const time = localTime(new Date(event.scheduledTime));
-    const slots = (env.COLLECTION_SLOTS || "08:00,09:00,10:00,14:00,16:00,18:00").split(",").map((s) => s.trim());
+    const slots = (env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00").split(",").map((s) => s.trim());
     if (!slots.includes(time)) return;
     if (!env.COLLECTOR_URL || !env.INGEST_TOKEN) {
       await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, new Date(event.scheduledTime).toISOString()).run();

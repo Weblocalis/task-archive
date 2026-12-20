@@ -21,14 +21,18 @@ Dans le dépôt `Weblocalis/task-archive` : **Settings → Secrets and variables
 | `PORTAL_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board` | Page du tableau des missions. |
 | `PORTAL_WELCOME_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome` | Page d'accueil / connexion du portail. |
 | `HOME_POSTCODE` | `45000` | Code postal de départ pour le rapport local JSON. |
-| `COLLECTION_SLOTS` | `08:00,09:00,10:00,14:00,16:00,18:00` | Créneaux horaires Europe/Paris. |
+| `COLLECTION_SLOTS` | `08:00,...,12:00` (15 min) + `13:00,...,18:00` (1 h) | 23 créneaux horaires Europe/Paris (à supprimer ou mettre à jour si déjà définie). |
 | `SAVE_BOARD_MHT` | `true` | Capture le `.mht` de la page du tableau des missions. |
 | `SAVE_TASK_MHT` | `true` | Capture aussi le `.mht` de chaque fiche mission. |
 
 ## Déclenchement et artefacts
 
 - **Manuel** : onglet **Actions → Mission Radar Collector → Run workflow**.
-- **Automatique** : le cron UTC couvre les heures `08:00, 09:00, 10:00, 14:00, 16:00, 18:00` en heure `Europe/Paris` (été comme hiver grâce au filtre de créneau).
+- **Automatique** : planificateur unique dans GitHub Actions (cron Cloudflare désactivé dans `wrangler.jsonc` pour éviter tout doublon) :
+  - `*/15 6-10 * * *` (UTC) + `0 11-17 * * *` (UTC), filtrés en heure `Europe/Paris` par tranche de 15 min :
+  - **08:00 à 12:00 inclus** : toutes les 15 min (17 créneaux).
+  - **13:00 à 18:00 inclus** : toutes les heures (6 créneaux).
+  - **Après 18:00 jusqu'à 08:00** : aucune collecte.
 - **Artefacts** : `archives/*.mht` et `reports/*.json` sont conservés **7 jours**, même en cas d'échec pour faciliter le diagnostic.
 
 ## Lecture des logs
