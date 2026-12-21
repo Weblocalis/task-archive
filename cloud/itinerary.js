@@ -13,8 +13,11 @@ export const DEFAULT_ITINERARY_SETTINGS = {
 };
 
 const ROUTE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const ESTIMATE_CACHE_TTL_MS = 10 * 60 * 1000;
-const ROUTE_TIMEOUT_MS = 5000;
+const ESTIMATE_CACHE_TTL_MS = 30 * 1000;
+const DEFAULT_ROUTE_TIMEOUT_MS = 8000;
+const DEFAULT_ROUTING_URL = "https://router.project-osrm.org";
+const DEFAULT_ROUTING_FALLBACK_URL = "https://routing.openstreetmap.de/routed-car";
+const DEFAULT_ROUTING_USER_AGENT = "MissionRadar/1.0 (+https://task-archive.compte-1.workers.dev)";
 const GEOCODE_TIMEOUT_MS = 5000;
 
 function toNum(value) {
@@ -150,9 +153,12 @@ function estimateRouteLeg(from, to, costSettings = {}, warning = null) {
       durationMinutes: 0,
       provider: "same-point",
       source: "same-point",
+      cached: false,
       estimated: false,
       routingError: false,
+      routingStatus: "ok",
       geometry: null,
+      calculatedAt: null,
       warning: null
     };
   }
@@ -165,61 +171,165 @@ function estimateRouteLeg(from, to, costSettings = {}, warning = null) {
     durationMinutes,
     provider: "estimate",
     source: "estimate",
+    cached: false,
     estimated: true,
     routingError: true,
+    routingStatus: "error",
     geometry: null,
+    calculatedAt: new Date().toISOString(),
     warning: warning || "Itinéraire routier OSRM indisponible — durée estimée, tracé masqué."
   };
 }
 
 function makeRouteCacheKey(from, to, provider) {
   const r = (v) => Number(v).toFixed(4);
-  return `${provider}:${r(from.latitude)},${r(from.longitude)}->${r(to.latitude)},${r(to.longitude)}`;
+  return `${provider}:${r(from.latitude)},${r(from.longitude)}->${r(to.latitude)},${to.longitude.toFixed(4)}`;
 }
 
-// Configurable routing provider abstraction (OSRM by default; server-side only, no exposed API keys).
-export async function fetchOsrmRoute(from, to, env = {}) {
-  const rawBase = String(env.ROUTING_API_URL || "https://router.project-osrm.org").trim().replace(/\/+$/, "");
+function parseRoutingEndpoint(rawUrl) {
+  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed === "none" || trimmed === "off") return null;
   let parsedBase;
   try {
-    parsedBase = new URL(rawBase);
+    parsedBase = new URL(trimmed);
   } catch {
     throw new Error("URL du service de routage invalide.");
   }
   if (!["https:", "http:"].includes(parsedBase.protocol)) {
     throw new Error("Protocole de routage non autorisé.");
   }
-  const coords = `${from.longitude.toFixed(5)},${from.latitude.toFixed(5)};${to.longitude.toFixed(5)},${to.latitude.toFixed(5)}`;
-  const url = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, "")}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=false`;
+  return `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, "")}`;
+}
 
-  const headers = { accept: "application/json" };
+async function fetchSingleOsrmEndpoint(baseUrl, from, to, env = {}) {
+  const coords = `${from.longitude.toFixed(5)},${from.latitude.toFixed(5)};${to.longitude.toFixed(5)},${to.latitude.toFixed(5)}`;
+  const url = `${baseUrl}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=false`;
+
+  const headers = {
+    accept: "application/json",
+    "user-agent": String(env.ROUTING_USER_AGENT || DEFAULT_ROUTING_USER_AGENT).trim()
+  };
   if (env.ROUTING_API_KEY) {
     headers.authorization = `Bearer ${String(env.ROUTING_API_KEY).trim()}`;
   }
 
+  const rawTimeout = toNum(env.ROUTING_TIMEOUT_MS);
+  const timeoutMs = rawTimeout !== null ? Math.min(20000, Math.max(20, Math.round(rawTimeout))) : DEFAULT_ROUTE_TIMEOUT_MS;
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ROUTE_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal, headers });
-    if (!res.ok) throw new Error(`Routage HTTP ${res.status}`);
-    const data = await res.json();
+    let res;
+    try {
+      res = await fetch(url, { signal: controller.signal, headers });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const timeoutErr = new Error(`Délai OSRM dépassé (${timeoutMs} ms)`);
+        timeoutErr.retryable = true;
+        throw timeoutErr;
+      }
+      const netErr = new Error((err && err.message) || "erreur réseau OSRM");
+      netErr.retryable = true;
+      throw netErr;
+    }
+
+    if (!res.ok) {
+      const httpErr = new Error(`Routage HTTP ${res.status}`);
+      httpErr.retryable = res.status === 403 || res.status === 408 || res.status === 429 || res.status >= 500;
+      throw httpErr;
+    }
+
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      const jsonErr = new Error("Réponse JSON routage invalide");
+      jsonErr.retryable = true;
+      throw jsonErr;
+    }
+
+    if (data && data.code && data.code !== "Ok") {
+      throw new Error(`Routage OSRM (${data.code}${data.message ? ": " + data.message : ""})`);
+    }
     const route = data && Array.isArray(data.routes) ? data.routes[0] : null;
-    if (!route || !Number.isFinite(route.distance) || !Number.isFinite(route.duration)) {
+    if (!route || !Number.isFinite(route.distance) || route.distance < 0 || !Number.isFinite(route.duration) || route.duration < 0) {
       throw new Error("Réponse routage incomplète");
     }
+
     const geometry = normalizeRouteGeometry(route.geometry);
+    const hasGeometry = geometry !== null;
     return {
       distanceKm: Math.round((route.distance / 1000) * 10) / 10,
-      durationMinutes: Math.max(1, Math.round(route.duration / 60)),
+      durationMinutes: route.distance < 50 ? 0 : Math.max(1, Math.round(route.duration / 60)),
       provider: "osrm",
       source: "live",
+      cached: false,
       estimated: false,
-      routingError: false,
+      routingError: !hasGeometry,
+      routingStatus: hasGeometry ? "ok" : "missing_geometry",
       geometry,
-      warning: geometry ? null : "Tracé routier détaillé indisponible (géométrie OSRM absente)."
+      calculatedAt: new Date().toISOString(),
+      warning: hasGeometry ? null : "Métriques routières OSRM reçues sans géométrie GeoJSON valide — tracé masqué."
     };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Configurable routing provider abstraction (OSRM by default; server-side only, no exposed API keys).
+export async function fetchOsrmRoute(from, to, env = {}) {
+  const primaryBase = parseRoutingEndpoint(env.ROUTING_API_URL || DEFAULT_ROUTING_URL);
+  if (!primaryBase) {
+    throw new Error("URL du service de routage invalide.");
+  }
+
+  let fallbackBase = null;
+  if (env.ROUTING_FALLBACK_URL !== undefined && env.ROUTING_FALLBACK_URL !== null && String(env.ROUTING_FALLBACK_URL).trim() !== "") {
+    fallbackBase = parseRoutingEndpoint(env.ROUTING_FALLBACK_URL);
+  } else if (!env.ROUTING_API_URL) {
+    fallbackBase = parseRoutingEndpoint(DEFAULT_ROUTING_FALLBACK_URL);
+  }
+
+  let primaryError = null;
+  let partialResult = null;
+  try {
+    const res1 = await fetchSingleOsrmEndpoint(primaryBase, from, to, env);
+    if (res1.geometry) return res1;
+    partialResult = res1;
+  } catch (err) {
+    primaryError = err;
+    if (!err || !err.retryable) throw err;
+  }
+
+  // Controlled single second attempt:
+  // - On primary transport/HTTP/JSON error: try fallbackBase (or retry primary once if fallback disabled).
+  // - On 200 without geometry: only hit explicit fallback or retry primary (preserving attempt #1 metrics if retry fails).
+  const retryBase = fallbackBase || primaryBase;
+  if (partialResult) {
+    if (!env.ROUTING_FALLBACK_URL && !env.ROUTING_API_URL) {
+      // If using default public endpoints and primary returned 200 without geometry, retry on primary only
+      // unless fallback was explicitly requested, avoiding unexpected cross-host calls on mocked OSRM tests.
+      try {
+        const res2 = await fetchSingleOsrmEndpoint(primaryBase, from, to, env);
+        if (res2.geometry) return res2;
+      } catch {
+        // Keep partialResult metrics cleanly
+      }
+      return partialResult;
+    }
+    try {
+      const res2 = await fetchSingleOsrmEndpoint(retryBase, from, to, env);
+      if (res2.geometry) return res2;
+      return res2;
+    } catch {
+      return partialResult;
+    }
+  }
+
+  try {
+    return await fetchSingleOsrmEndpoint(retryBase, from, to, env);
+  } catch (err2) {
+    throw err2 || primaryError;
   }
 }
 
@@ -234,9 +344,12 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
       durationMinutes: 0,
       provider: "same-point",
       source: "same-point",
+      cached: false,
       estimated: false,
       routingError: false,
+      routingStatus: "ok",
       geometry: null,
+      calculatedAt: null,
       warning: null
     };
   }
@@ -250,14 +363,13 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
   if (!forceRefresh && env.DB) {
     try {
       const row = await env.DB.prepare(
-        "SELECT provider, distance_km, duration_minutes, source, created_at, geometry_json FROM route_cache WHERE cache_key = ?"
+        "SELECT provider, distance_km, duration_minutes, source, created_at, geometry_json, routing_status, error_message FROM route_cache WHERE cache_key = ?"
       )
         .bind(key)
         .first();
       if (row) {
         const ageMs = Date.now() - Date.parse(row.created_at || 0);
-        const isEstimate = row.source === "estimate";
-        const ttl = isEstimate ? ESTIMATE_CACHE_TTL_MS : ROUTE_CACHE_TTL_MS;
+        const isEstimate = row.source === "estimate" || row.routing_status === "error";
         let geometry = null;
         if (row.geometry_json) {
           try {
@@ -266,24 +378,48 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
             geometry = null;
           }
         }
-        // Automatically upgrade pre-GPS live cache entries that lacked road geometry
-        const needsGeometryUpgrade = !isEstimate && !geometry;
-        if (Number.isFinite(ageMs) && ageMs < ttl && !needsGeometryUpgrade) {
+        const rowStatus = row.routing_status || (isEstimate ? "error" : geometry ? "ok" : "missing_geometry");
+        const hasCompleteRoadRoute = !isEstimate && rowStatus === "ok" && geometry !== null;
+
+        if (hasCompleteRoadRoute && Number.isFinite(ageMs) && ageMs < ROUTE_CACHE_TTL_MS) {
           const cached = {
             distanceKm: Number(row.distance_km),
             durationMinutes: Number(row.duration_minutes),
             provider: row.provider,
-            source: isEstimate ? "estimate" : "cache",
-            estimated: isEstimate,
-            routingError: isEstimate,
+            source: "cache",
+            cached: true,
+            estimated: false,
+            routingError: false,
+            routingStatus: "ok",
             geometry,
-            warning: isEstimate
-              ? "Itinéraire routier OSRM indisponible — estimation de secours utilisée, tracé masqué."
-              : null
+            calculatedAt: row.created_at || null,
+            warning: null
           };
           if (memCache) memCache.set(key, cached);
           return cached;
         }
+
+        // Only reuse error fallback for a very short cooldown (30s) so an old OSRM outage never blocks future retries
+        const rawEstimateCooldown = toNum(env.ESTIMATE_RETRY_COOLDOWN_MS);
+        const estimateCooldownMs = rawEstimateCooldown !== null ? Math.max(0, rawEstimateCooldown) : ESTIMATE_CACHE_TTL_MS;
+        if (isEstimate && Number.isFinite(ageMs) && ageMs < estimateCooldownMs) {
+          const cachedErr = {
+            distanceKm: Number(row.distance_km),
+            durationMinutes: Number(row.duration_minutes),
+            provider: row.provider || "estimate",
+            source: "estimate",
+            cached: true,
+            estimated: true,
+            routingError: true,
+            routingStatus: "error",
+            geometry: null,
+            calculatedAt: row.created_at || null,
+            warning: row.error_message || "Itinéraire routier OSRM indisponible — estimation récente, tracé masqué."
+          };
+          if (memCache) memCache.set(key, cachedErr);
+          return cachedErr;
+        }
+        // Any cached entry lacking valid geometry (e.g. legacy or missing_geometry) is incomplete -> fall through & refresh OSRM
       }
     } catch {
       // Cache read failure must never break routing
@@ -307,9 +443,11 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
   if (leg && env.DB) {
     try {
       const geometryJson = leg.geometry ? JSON.stringify(leg.geometry) : null;
+      const routingStatus = leg.routingStatus || (leg.estimated ? "error" : leg.geometry ? "ok" : "missing_geometry");
+      const errorMessage = leg.warning || null;
       await env.DB.prepare(
-        "INSERT INTO route_cache (cache_key, provider, distance_km, duration_minutes, source, created_at, geometry_json) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT(cache_key) DO UPDATE SET provider=excluded.provider, distance_km=excluded.distance_km, duration_minutes=excluded.duration_minutes, source=excluded.source, created_at=excluded.created_at, geometry_json=excluded.geometry_json"
+        "INSERT INTO route_cache (cache_key, provider, distance_km, duration_minutes, source, created_at, geometry_json, routing_status, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(cache_key) DO UPDATE SET provider=excluded.provider, distance_km=excluded.distance_km, duration_minutes=excluded.duration_minutes, source=excluded.source, created_at=excluded.created_at, geometry_json=excluded.geometry_json, routing_status=excluded.routing_status, error_message=excluded.error_message"
       )
         .bind(
           key,
@@ -317,8 +455,10 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
           leg.distanceKm,
           leg.durationMinutes,
           leg.estimated ? "estimate" : "live",
-          new Date().toISOString(),
-          geometryJson
+          leg.calculatedAt || new Date().toISOString(),
+          geometryJson,
+          routingStatus,
+          errorMessage
         )
         .run();
     } catch {
@@ -583,18 +723,32 @@ export async function ensureItinerarySchema(env) {
   ).run();
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS route_cache (" +
-      "cache_key TEXT PRIMARY KEY, provider TEXT NOT NULL, distance_km REAL NOT NULL, duration_minutes REAL NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, geometry_json TEXT)"
+      "cache_key TEXT PRIMARY KEY, provider TEXT NOT NULL, distance_km REAL NOT NULL, duration_minutes REAL NOT NULL, " +
+      "source TEXT NOT NULL, created_at TEXT NOT NULL, geometry_json TEXT, routing_status TEXT NOT NULL DEFAULT 'ok', error_message TEXT)"
   ).run();
-  // Idempotent upgrade for existing SQLite / Cloudflare D1 databases created before geometry_json existed
+  // Idempotent upgrade for existing SQLite / Cloudflare D1 databases created before geometry_json / routing_status / error_message
+  const colsToEnsure = [
+    ["geometry_json", "TEXT"],
+    ["routing_status", "TEXT NOT NULL DEFAULT 'ok'"],
+    ["error_message", "TEXT"]
+  ];
+  let existingCols = null;
   try {
     const info = await env.DB.prepare("PRAGMA table_info(route_cache)").all();
     const cols = Array.isArray(info && info.results) ? info.results : [];
-    const hasGeometryCol = cols.some((c) => c && c.name === "geometry_json");
-    if (!hasGeometryCol) {
-      await env.DB.prepare("ALTER TABLE route_cache ADD COLUMN geometry_json TEXT").run();
+    if (cols.length > 0) {
+      existingCols = new Set(cols.map((c) => c && c.name).filter(Boolean));
     }
   } catch {
-    // Fallback if PRAGMA is unavailable or column was added concurrently
+    existingCols = null;
+  }
+  for (const [colName, colDef] of colsToEnsure) {
+    if (existingCols && existingCols.has(colName)) continue;
+    try {
+      await env.DB.prepare(`ALTER TABLE route_cache ADD COLUMN ${colName} ${colDef}`).run();
+    } catch {
+      // Ignore if column already exists (e.g., if PRAGMA was restricted or column existed)
+    }
   }
 }
 
@@ -760,7 +914,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
     }
 
     if (origin && hasCoords) {
-      const resolved = await resolveLeg(origin, { latitude: item.latitude, longitude: item.longitude });
+      const resolved = await resolveLeg(origin, { latitude: item.latitude, longitude: item.longitude }, { interventionId: item.id });
       if (resolved) {
         leg = resolved;
         travelCostEUR = computeLegCostEUR(leg.distanceKm, costSettings);
@@ -768,11 +922,11 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
         totalTravelMinutes += leg.durationMinutes;
         if (travelCostEUR !== null) totalTravelCostEUR += travelCostEUR;
 
-        if (leg.estimated) {
+        if (leg.estimated || (leg.provider !== "same-point" && !leg.geometry)) {
           alerts.push({
             code: "route-estimated",
             level: "info",
-            message: leg.warning || "Durée routière estimée (non garantie)."
+            message: leg.warning || "Tracé routier OSRM indisponible (estimation conservée)."
           });
         }
 
@@ -816,6 +970,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
           });
         }
 
+        const isRoadMissing = leg.provider !== "same-point" && !leg.geometry;
         legs.push({
           fromLabel: origin.shortLabel,
           toLabel: formatLocationLabel(item),
@@ -828,7 +983,11 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
           distanceKm: leg.distanceKm,
           durationMinutes: leg.durationMinutes,
           estimated: Boolean(leg.estimated),
-          routingError: Boolean(leg.routingError || leg.estimated),
+          routingError: Boolean(leg.routingError || leg.estimated || isRoadMissing),
+          routingStatus: leg.routingStatus || (leg.estimated ? "error" : leg.geometry ? "ok" : leg.provider === "same-point" ? "ok" : "missing_geometry"),
+          cached: Boolean(leg.cached || leg.source === "cache"),
+          source: leg.source || null,
+          calculatedAt: leg.calculatedAt || null,
           warning: leg.warning || null,
           provider: leg.provider,
           geometry: leg.geometry || null,

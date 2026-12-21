@@ -263,14 +263,20 @@ async function listInterventions(env) {
   return results.map(rowToIntervention).filter(Boolean);
 }
 
-async function buildItineraryPayload(env, { forceRefresh = false } = {}) {
+async function buildItineraryPayload(env, { forceRefresh = false, retryInterventionId = null } = {}) {
   const [interventions, itinerarySettings, costSettings] = await Promise.all([
     listInterventions(env),
     getItinerarySettings(env),
     getSettings(env)
   ]);
   const memCache = new Map();
-  const routeLegFn = (from, to) => getRouteLeg(from, to, { env, costSettings, memCache, forceRefresh });
+  const routeLegFn = (from, to, ctx = {}) =>
+    getRouteLeg(from, to, {
+      env,
+      costSettings,
+      memCache,
+      forceRefresh: Boolean(forceRefresh || (retryInterventionId && ctx && ctx.interventionId === retryInterventionId))
+    });
   return computeItinerary(interventions, itinerarySettings, costSettings, routeLegFn);
 }
 
@@ -458,6 +464,16 @@ async function handleItineraryRequest(request, env, url) {
     await env.DB.prepare("DELETE FROM planned_interventions WHERE id = ?").bind(id).run();
     const itinerary = await buildItineraryPayload(env);
     return json({ deleted: true, id, itinerary });
+  }
+
+  const legRetryMatch = path.match(/^\/api\/itinerary\/legs\/([A-Za-z0-9_-]{1,80})\/retry$/);
+  if (legRetryMatch && method === "POST") {
+    const interventionId = legRetryMatch[1];
+    const existingRow = await env.DB.prepare("SELECT id FROM planned_interventions WHERE id = ?").bind(interventionId).first();
+    if (!existingRow) return json({ error: "Intervention introuvable." }, 404);
+    const itinerary = await buildItineraryPayload(env, { retryInterventionId: interventionId });
+    const leg = (itinerary.legs || []).find((l) => l.toInterventionId === interventionId || l.interventionId === interventionId) || null;
+    return json({ retriedInterventionId: interventionId, leg, itinerary });
   }
 
   if (path === "/api/itinerary/recalculate" && method === "POST") {

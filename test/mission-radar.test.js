@@ -747,9 +747,10 @@ test("gps map: normalizeRouteGeometry validates LineString, rounds to 5 decimals
   assert.deepEqual(clean.coordinates[1], [-1.01235, 46.01235]);
 });
 
-test("gps map: fetchOsrmRoute requests full GeoJSON road geometry and returns non-straight-line coordinates", async () => {
+test("gps map: fetchOsrmRoute sends User-Agent, requests full GeoJSON road geometry, and returns non-straight-line coordinates", async () => {
   const origFetch = globalThis.fetch;
   let capturedUrl = "";
+  let capturedHeaders = {};
   const roadCoords = [
     [-1.0588, 46.18681],
     [-1.0311, 46.0902],
@@ -757,9 +758,11 @@ test("gps map: fetchOsrmRoute requests full GeoJSON road geometry and returns no
     [-1.0225, 45.7812],
     [-1.0856, 45.65386]
   ];
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init = {}) => {
     capturedUrl = String(url);
+    capturedHeaders = init.headers || {};
     return new Response(JSON.stringify({
+      code: "Ok",
       routes: [{ distance: 81420, duration: 4620, geometry: { type: "LineString", coordinates: roadCoords } }]
     }), { status: 200 });
   };
@@ -767,10 +770,12 @@ test("gps map: fetchOsrmRoute requests full GeoJSON road geometry and returns no
     const leg = await fetchOsrmRoute(DOMPIERRE, SAINT_PALAIS);
     assert.ok(capturedUrl.includes("overview=full"), "must request overview=full");
     assert.ok(capturedUrl.includes("geometries=geojson"), "must request geometries=geojson");
+    assert.ok(capturedHeaders["user-agent"] && capturedHeaders["user-agent"].includes("MissionRadar"), "must send descriptive User-Agent");
     assert.equal(leg.distanceKm, 81.4);
     assert.equal(leg.durationMinutes, 77);
     assert.equal(leg.estimated, false);
     assert.equal(leg.routingError, false);
+    assert.equal(leg.routingStatus, "ok");
     assert.equal(leg.warning, null);
     assert.equal(leg.geometry.type, "LineString");
     assert.equal(leg.geometry.coordinates.length, 5);
@@ -780,9 +785,9 @@ test("gps map: fetchOsrmRoute requests full GeoJSON road geometry and returns no
   }
 });
 
-test("gps map: getRouteLeg caches geometry_json, upgrades legacy geometry-less rows, and handles idempotent schema", async () => {
+test("gps map: getRouteLeg stores and retrieves geometry_json in D1, upgrades legacy rows, and retries missing_geometry", async () => {
   const env = makeInMemoryEnv("gps-tok");
-  // Simulate pre-GPS route_cache without geometry_json column
+  // Simulate pre-GPS route_cache without geometry_json / routing_status / error_message columns
   await env.DB.exec("DROP TABLE route_cache");
   await env.DB.exec(
     "CREATE TABLE route_cache (cache_key TEXT PRIMARY KEY, provider TEXT NOT NULL, distance_km REAL NOT NULL, duration_minutes REAL NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL)"
@@ -801,9 +806,10 @@ test("gps map: getRouteLeg caches geometry_json, upgrades legacy geometry-less r
   globalThis.fetch = async () => {
     osrmCalls += 1;
     return new Response(JSON.stringify({
+      code: "Ok",
       routes: [{
-        distance: 81400,
-        duration: 4620,
+        distance: 80423,
+        duration: 4522,
         geometry: { type: "LineString", coordinates: [[-1.0588, 46.18681], [-0.9616, 45.9367], [-1.0856, 45.65386]] }
       }]
     }), { status: 200 });
@@ -813,29 +819,201 @@ test("gps map: getRouteLeg caches geometry_json, upgrades legacy geometry-less r
     const first = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
     assert.equal(osrmCalls, 1);
     assert.equal(first.geometry.coordinates.length, 3);
-    assert.equal(first.distanceKm, 81.4);
+    assert.equal(first.distanceKm, 80.4);
+    assert.equal(first.routingStatus, "ok");
+
+    // Verify D1 row actually persisted geometry_json and routing_status = 'ok'
+    const stored = await env.DB.prepare("SELECT geometry_json, routing_status, distance_km FROM route_cache WHERE cache_key = ?").bind(legacyKey).first();
+    assert.equal(stored.routing_status, "ok");
+    assert.equal(Number(stored.distance_km), 80.4);
+    assert.ok(stored.geometry_json && JSON.parse(stored.geometry_json).coordinates.length === 3);
 
     // 2nd call without memCache hits D1 route_cache with geometry -> 0 extra OSRM calls
     const second = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
     assert.equal(osrmCalls, 1);
     assert.equal(second.source, "cache");
+    assert.equal(second.cached, true);
     assert.equal(second.geometry.coordinates.length, 3);
+
+    // Cache with metrics but missing_geometry MUST NOT be treated as complete and triggers OSRM refresh
+    await env.DB.prepare(
+      "UPDATE route_cache SET geometry_json = NULL, routing_status = 'missing_geometry' WHERE cache_key = ?"
+    ).bind(legacyKey).run();
+    const third = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
+    assert.equal(osrmCalls, 2);
+    assert.equal(third.routingStatus, "ok");
+    assert.equal(third.geometry.coordinates.length, 3);
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test("gps map: OSRM failure returns null geometry, routingError=true, and explicit warning (no fake line)", async () => {
+test("gps map: OSRM primary failure falls back to secondary endpoint, and expired error cache recovers automatically", async () => {
+  const env = { ...makeInMemoryEnv("fb-tok"), ROUTING_FALLBACK_URL: "https://fallback.example.test", ESTIMATE_RETRY_COOLDOWN_MS: 30000 };
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response("Service Unavailable", { status: 503 });
+  let phase = "primary_down_fallback_ok";
+  const seenUrls = [];
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    seenUrls.push(s);
+    if (phase === "primary_down_fallback_ok") {
+      if (s.includes("router.project-osrm.org")) return new Response("Rate Limited", { status: 429 });
+      if (s.includes("fallback.example.test")) {
+        return new Response(JSON.stringify({
+          code: "Ok",
+          routes: [{ distance: 80400, duration: 4500, geometry: { type: "LineString", coordinates: [[-1.0588, 46.18681], [-0.98, 45.9], [-1.0856, 45.65386]] } }]
+        }), { status: 200 });
+      }
+    }
+    if (phase === "all_down") {
+      return new Response("Service Unavailable", { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      code: "Ok",
+      routes: [{ distance: 80500, duration: 4510, geometry: { type: "LineString", coordinates: [[-1.0588, 46.18681], [-0.98, 45.9], [-1.0856, 45.65386]] } }]
+    }), { status: 200 });
+  };
+
   try {
-    const leg = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env: {}, costSettings: baseCloudSettings });
-    assert.equal(leg.estimated, true);
-    assert.equal(leg.routingError, true);
-    assert.equal(leg.geometry, null);
-    assert.ok(leg.warning && leg.warning.includes("OSRM indisponible"));
-    assert.ok(Number.isFinite(leg.distanceKm) && leg.distanceKm > 0);
-    assert.ok(Number.isFinite(leg.durationMinutes) && leg.durationMinutes > 0);
+    // 1. Primary 429 -> automatic controlled fallback succeeds
+    const recovered = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
+    assert.equal(recovered.routingError, false);
+    assert.equal(recovered.routingStatus, "ok");
+    assert.equal(recovered.geometry.coordinates.length, 3);
+    assert.ok(seenUrls.some((u) => u.includes("fallback.example.test")));
+
+    // 2. Both down with forceRefresh -> returns explicit error & stores estimate, NOT blocking once cooldown elapsed
+    phase = "all_down";
+    const failed = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env, costSettings: baseCloudSettings, forceRefresh: true });
+    assert.equal(failed.estimated, true);
+    assert.equal(failed.routingError, true);
+    assert.equal(failed.routingStatus, "error");
+    assert.equal(failed.geometry, null);
+    assert.ok(failed.warning && failed.warning.includes("OSRM indisponible"));
+
+    // Simulate expired error row (> 30s old) -> next load retries OSRM and succeeds cleanly
+    const key = `osrm:${DOMPIERRE.latitude.toFixed(4)},${DOMPIERRE.longitude.toFixed(4)}->${SAINT_PALAIS.latitude.toFixed(4)},${SAINT_PALAIS.longitude.toFixed(4)}`;
+    await env.DB.prepare("UPDATE route_cache SET created_at = ? WHERE cache_key = ?")
+      .bind(new Date(Date.now() - 60000).toISOString(), key).run();
+    phase = "all_ok";
+    const healed = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env, costSettings: baseCloudSettings });
+    assert.equal(healed.routingError, false);
+    assert.equal(healed.routingStatus, "ok");
+    assert.equal(healed.geometry.coordinates.length, 3);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("gps map: handles invalid HTTP/JSON responses, AbortController timeout, and invalid GeoJSON geometry cleanly", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Invalid non-JSON response (e.g. HTML proxy error on 200/502)
+    globalThis.fetch = async () => new Response("<html>Bad Gateway</html>", { status: 200 });
+    const badJsonLeg = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env: { ROUTING_FALLBACK_URL: "none" }, costSettings: baseCloudSettings });
+    assert.equal(badJsonLeg.routingError, true);
+    assert.equal(badJsonLeg.geometry, null);
+    assert.ok(badJsonLeg.warning.includes("JSON"));
+
+    // 2. Timeout using AbortController
+    globalThis.fetch = (_url, init = {}) => new Promise((_resolve, reject) => {
+      if (init.signal) {
+        init.signal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }
+    });
+    const timedOutLeg = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, {
+      env: { ROUTING_TIMEOUT_MS: 25, ROUTING_FALLBACK_URL: "none" },
+      costSettings: baseCloudSettings
+    });
+    assert.equal(timedOutLeg.routingError, true);
+    assert.equal(timedOutLeg.geometry, null);
+    assert.ok(timedOutLeg.warning.includes("Délai OSRM"));
+
+    // 3. Invalid GeoJSON geometry returned with valid distance/duration -> rejected, marked incomplete (missing_geometry)
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      code: "Ok",
+      routes: [{ distance: 80400, duration: 4500, geometry: { type: "Polygon", coordinates: [[[0, 0]]] } }]
+    }), { status: 200 });
+    const badGeomLeg = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, {
+      env: { ROUTING_FALLBACK_URL: "none" },
+      costSettings: baseCloudSettings
+    });
+    assert.equal(badGeomLeg.distanceKm, 80.4);
+    assert.equal(badGeomLeg.geometry, null);
+    assert.equal(badGeomLeg.routingStatus, "missing_geometry");
+    assert.equal(badGeomLeg.routingError, true);
+    assert.ok(badGeomLeg.warning && badGeomLeg.warning.includes("géométrie GeoJSON"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("gps map: POST /api/itinerary/legs/:id/retry requires auth, retries only target leg, and keeps other legs cached", async () => {
+  const env = makeInMemoryEnv("retry-secret");
+  const auth = { authorization: "Bearer retry-secret", "content-type": "application/json" };
+
+  // Unauthenticated must be 401
+  const unauth = await worker.fetch(new Request("https://local/api/itinerary/legs/any-id/retry", { method: "POST" }), env);
+  assert.equal(unauth.status, 401);
+
+  let mode = "leg2_fails";
+  let osrmFetchCount = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    osrmFetchCount += 1;
+    const s = String(url);
+    if (mode === "leg2_fails" && s.includes(ROCHEFORT.latitude.toFixed(5))) {
+      return new Response("Down", { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      code: "Ok",
+      routes: [{
+        distance: 42000,
+        duration: 2400,
+        geometry: { type: "LineString", coordinates: [[-1.0588, 46.18681], [-1.01, 46.05], [-0.9616, 45.9367]] }
+      }]
+    }), { status: 200 });
+  };
+
+  try {
+    const c1 = await (await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "A", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, status: "acceptée" })
+    }), env)).json();
+    const c2 = await (await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "B", ...SAINT_PALAIS, date: "2026-12-31", startTime: "09:00", durationMinutes: 60, status: "acceptée" })
+    }), env)).json();
+    const c3 = await (await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "C", ...ROCHEFORT, date: "2027-01-02", startTime: "09:00", durationMinutes: 60, status: "acceptée" })
+    }), env)).json();
+
+    assert.equal(c3.itinerary.legs[0].routingStatus, "ok"); // A -> B cached with geometry
+    assert.equal(c3.itinerary.legs[1].routingError, true);  // B -> C failed
+    assert.equal(c3.itinerary.legs[1].geometry, null);
+
+    // Retry ONLY leg C (c3.id) now that OSRM is back
+    mode = "all_ok";
+    osrmFetchCount = 0;
+    const retryRes = await worker.fetch(new Request(`https://local/api/itinerary/legs/${c3.id}/retry`, {
+      method: "POST", headers: auth
+    }), env);
+    assert.equal(retryRes.status, 200);
+    const retryJson = await retryRes.json();
+    // Only 1 leg (B -> C) should have queried OSRM; leg A -> B stayed in cache!
+    assert.equal(osrmFetchCount, 1);
+    assert.equal(retryJson.leg.routingStatus, "ok");
+    assert.equal(retryJson.leg.routingError, false);
+    assert.equal(retryJson.leg.geometry.coordinates.length, 3);
+    assert.equal(retryJson.itinerary.legs[0].source, "cache");
+    assert.equal(retryJson.itinerary.steps[0].id, c1.id);
+    assert.equal(retryJson.itinerary.steps[1].id, c2.id);
+    assert.equal(retryJson.itinerary.steps[2].id, c3.id);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -850,6 +1028,7 @@ test("gps map: computeItinerary preserves chronological legs with geometry and n
     source: "live",
     estimated: false,
     routingError: false,
+    routingStatus: "ok",
     geometry: mockGeom,
     warning: null
   }));
@@ -869,28 +1048,34 @@ test("gps map: computeItinerary preserves chronological legs with geometry and n
   assert.equal(res.legs[0].routingError, false);
 });
 
-test("gps map: dashboard ships valid JS, no straight-line fallback, mobile summary panel, and no token leak", () => {
+test("gps map: dashboard ships valid JS, no straight-line fallback, retry button, mobile summary panel, and no token leak", () => {
   const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(m, "inline script must exist");
   // Must parse cleanly in JS engine
   assert.doesNotThrow(() => new Function(m[1]));
   // Must NOT draw straight line fallback using fromLatitude/toLatitude
   assert.ok(!m[1].includes("L.polyline([[leg.fromLatitude"), "must not draw straight line fallback");
-  // Must contain real GeoJSON [lon,lat]->[lat,lon] conversion and GPS helpers
+  // Must contain real GeoJSON [lon,lat]->[lat,lon] conversion, GPS helpers, and per-leg retry
   assert.ok(m[1].includes("function geoJsonToLatLngs"));
   assert.ok(m[1].includes("function formatGpsKm"));
   assert.ok(m[1].includes("function formatGpsDuration"));
   assert.ok(m[1].includes("window.itinFocusMapStep"));
   assert.ok(m[1].includes("window.itinFocusMapLeg"));
-  // Must include chronological summary panel, zoom/fit button, and honest disclaimer
+  assert.ok(m[1].includes("window.itinRetryLeg"));
+  assert.ok(m[1].includes("/api/itinerary/legs/"));
+  assert.ok(m[1].includes("trajet(s) routier(s)"));
+  // Must include chronological summary panel, zoom/fit & retry buttons, and honest disclaimer
   assert.ok(DASHBOARD.includes('id="itinMapSummaryList"'));
   assert.ok(DASHBOARD.includes('id="itinMapFitBtn"'));
+  assert.ok(DASHBOARD.includes('id="itinMapRetryBtn"'));
+  assert.ok(DASHBOARD.includes("Réessayer le tracé"));
   assert.ok(DASHBOARD.includes("Tout voir"));
   assert.ok(DASHBOARD.includes("overflow-wrap: anywhere"));
   assert.ok(DASHBOARD.includes("n’est pas un guidage vocal GPS en temps réel"));
   // Must not persist INGEST_TOKEN in browser storage
   assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
 });
+
 
 
 
