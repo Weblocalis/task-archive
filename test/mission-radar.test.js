@@ -1697,10 +1697,30 @@ test("min-30: dashboard includes Exclues (< 30 €) chip and excludes < 30 EUR f
   assert.ok(m[1].includes("excludedBelowMinCount"));
 });
 
+test("mobile-ui: optimizes touch targets, 16px mobile inputs, 2x2 itinerary metrics, scoped KPIs, and reduced motion", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
 
+  // Mobile layout classes & touch/zoom safeguards
+  assert.ok(DASHBOARD.includes("touch-action: manipulation"));
+  assert.ok(DASHBOARD.includes("font-size: 16px;"));
+  assert.ok(DASHBOARD.includes(".itin-step-metrics"));
+  assert.ok(DASHBOARD.includes(".itin-view-switch"));
+  assert.ok(DASHBOARD.includes(".card-actions-btns"));
+  assert.ok(DASHBOARD.includes(".itin-eval-head"));
+  assert.ok(DASHBOARD.includes("prefers-reduced-motion: reduce"));
 
+  // No thick left accent bar on itinerary cards
+  const stepCardCss = DASHBOARD.slice(
+    DASHBOARD.indexOf(".itin-step-card {"),
+    DASHBOARD.indexOf(".itin-step-head {")
+  );
+  assert.ok(!stepCardCss.includes("border-left"), "itin-step-card must not use thick border-left bars");
 
-
-
-
-
+  // Global Missions KPI grid lives inside #tabMissions so Itinerary/Settings/Import stay uncluttered on mobile
+  const tabMissionsIdx = DASHBOARD.indexOf('id="tabMissions"');
+  const globalKpiIdx = DASHBOARD.indexOf('id="globalKpiGrid"');
+  const tabItineraryIdx = DASHBOARD.indexOf('id="tabItinerary"');
+  assert.ok(tabMissionsIdx > 0 && globalKpiIdx > tabMissionsIdx && globalKpiIdx < tabItineraryIdx);
+});
