@@ -6,6 +6,7 @@ import {
   validateInterventionInput,
   rowToIntervention,
   geocodeAddressCandidates,
+  isUnambiguousGeocode,
   getRouteLeg,
   computeItinerary,
   evaluateCandidateInsertion
@@ -275,12 +276,13 @@ async function buildItineraryPayload(env, { forceRefresh = false } = {}) {
 
 async function tryAutoGeocode(address, postcode, city) {
   const parts = [address, postcode, city].map((v) => String(v || "").trim()).filter(Boolean);
-  if (!parts.length) return null;
+  if (!parts.length) return { best: null, candidates: [], unambiguous: false };
   try {
-    const candidates = await geocodeAddressCandidates(parts.join(" "), postcode, 1);
-    return candidates[0] || null;
+    const candidates = await geocodeAddressCandidates(parts.join(" "), postcode, 3);
+    const unambiguous = isUnambiguousGeocode(candidates);
+    return { best: candidates[0] || null, candidates, unambiguous };
   } catch {
-    return null;
+    return { best: null, candidates: [], unambiguous: false };
   }
 }
 
@@ -300,12 +302,12 @@ async function handleItineraryRequest(request, env, url) {
     let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
     let validated; try { validated = validateItinerarySettings(input); } catch (err) { return json({ error: err.message }, 400); }
     if (validated.startLatitude === null && validated.startLongitude === null && (validated.startAddress || validated.startPostcode || validated.startCity)) {
-      const geo = await tryAutoGeocode(validated.startAddress, validated.startPostcode, validated.startCity);
-      if (geo) {
-        validated.startLatitude = geo.latitude;
-        validated.startLongitude = geo.longitude;
-        if (!validated.startCity && geo.city) validated.startCity = geo.city;
-        if (!validated.startPostcode && geo.postcode) validated.startPostcode = geo.postcode;
+      const autoGeo = await tryAutoGeocode(validated.startAddress, validated.startPostcode, validated.startCity);
+      if (autoGeo.best && autoGeo.unambiguous) {
+        validated.startLatitude = autoGeo.best.latitude;
+        validated.startLongitude = autoGeo.best.longitude;
+        if (!validated.startCity && autoGeo.best.city) validated.startCity = autoGeo.best.city;
+        if (!validated.startPostcode && autoGeo.best.postcode) validated.startPostcode = autoGeo.best.postcode;
       }
     }
     const now = new Date().toISOString();
@@ -344,22 +346,24 @@ async function handleItineraryRequest(request, env, url) {
     let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
     let v; try { v = validateInterventionInput(input); } catch (err) { return json({ error: err.message }, 400); }
     if (v.latitude === null && v.longitude === null && (v.address || v.postcode || v.city)) {
-      const geo = await tryAutoGeocode(v.address, v.postcode, v.city);
-      if (geo) {
-        v.latitude = geo.latitude;
-        v.longitude = geo.longitude;
-        if (!v.city && geo.city) v.city = geo.city;
-        if (!v.postcode && geo.postcode) v.postcode = geo.postcode;
-        if (!v.geocodeVerified && geo.score >= 0.7) v.geocodeVerified = 1;
+      const autoGeo = await tryAutoGeocode(v.address, v.postcode, v.city);
+      if (autoGeo.best && autoGeo.unambiguous) {
+        v.latitude = autoGeo.best.latitude;
+        v.longitude = autoGeo.best.longitude;
+        if (!v.city && autoGeo.best.city) v.city = autoGeo.best.city;
+        if (!v.postcode && autoGeo.best.postcode) v.postcode = autoGeo.best.postcode;
+        v.geocodeVerified = 1;
+      } else {
+        v.geocodeVerified = 0;
       }
     }
     if (v.originLatitude === null && v.originLongitude === null && (v.originAddress || v.originPostcode || v.originCity)) {
-      const oGeo = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
-      if (oGeo) {
-        v.originLatitude = oGeo.latitude;
-        v.originLongitude = oGeo.longitude;
-        if (!v.originCity && oGeo.city) v.originCity = oGeo.city;
-        if (!v.originPostcode && oGeo.postcode) v.originPostcode = oGeo.postcode;
+      const oAuto = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
+      if (oAuto.best && oAuto.unambiguous) {
+        v.originLatitude = oAuto.best.latitude;
+        v.originLongitude = oAuto.best.longitude;
+        if (!v.originCity && oAuto.best.city) v.originCity = oAuto.best.city;
+        if (!v.originPostcode && oAuto.best.postcode) v.originPostcode = oAuto.best.postcode;
       }
     }
     const id = generateId();
@@ -410,22 +414,24 @@ async function handleItineraryRequest(request, env, url) {
 
     let v; try { v = validateInterventionInput(merged); } catch (err) { return json({ error: err.message }, 400); }
     if (v.latitude === null && v.longitude === null && (v.address || v.postcode || v.city)) {
-      const geo = await tryAutoGeocode(v.address, v.postcode, v.city);
-      if (geo) {
-        v.latitude = geo.latitude;
-        v.longitude = geo.longitude;
-        if (!v.city && geo.city) v.city = geo.city;
-        if (!v.postcode && geo.postcode) v.postcode = geo.postcode;
-        if (!v.geocodeVerified && geo.score >= 0.7) v.geocodeVerified = 1;
+      const autoGeo = await tryAutoGeocode(v.address, v.postcode, v.city);
+      if (autoGeo.best && autoGeo.unambiguous) {
+        v.latitude = autoGeo.best.latitude;
+        v.longitude = autoGeo.best.longitude;
+        if (!v.city && autoGeo.best.city) v.city = autoGeo.best.city;
+        if (!v.postcode && autoGeo.best.postcode) v.postcode = autoGeo.best.postcode;
+        v.geocodeVerified = 1;
+      } else {
+        v.geocodeVerified = 0;
       }
     }
     if (v.originLatitude === null && v.originLongitude === null && (v.originAddress || v.originPostcode || v.originCity)) {
-      const oGeo = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
-      if (oGeo) {
-        v.originLatitude = oGeo.latitude;
-        v.originLongitude = oGeo.longitude;
-        if (!v.originCity && oGeo.city) v.originCity = oGeo.city;
-        if (!v.originPostcode && oGeo.postcode) v.originPostcode = oGeo.postcode;
+      const oAuto = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
+      if (oAuto.best && oAuto.unambiguous) {
+        v.originLatitude = oAuto.best.latitude;
+        v.originLongitude = oAuto.best.longitude;
+        if (!v.originCity && oAuto.best.city) v.originCity = oAuto.best.city;
+        if (!v.originPostcode && oAuto.best.postcode) v.originPostcode = oAuto.best.postcode;
       }
     }
     const now = new Date().toISOString();

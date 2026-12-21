@@ -252,11 +252,46 @@ export async function getRouteLeg(from, to, { env = {}, costSettings = {}, memCa
   return leg;
 }
 
+// Normalize pasted French addresses (abbreviations, curly apostrophes, commas, accents preserved).
+export function normalizeFrenchAddressQuery(raw, explicitPostcode = "") {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/[’ʼ`]/g, "'")
+    .replace(/,/g, " ")
+    .replace(/\bav\.?(?=\s)/gi, "Avenue")
+    .replace(/\b(?:bd|bld)\.?(?=\s)/gi, "Boulevard")
+    .replace(/\brte\.?(?=\s)/gi, "Route")
+    .replace(/\bpl\.?(?=\s)/gi, "Place")
+    .replace(/\bimp\.?(?=\s)/gi, "Impasse")
+    .replace(/\ball\.?(?=\s)/gi, "Allée")
+    .replace(/\bch\.?(?=\s)/gi, "Chemin")
+    .replace(/\bst\.?(?=\s)/gi, "Saint")
+    .replace(/\bste\.?(?=\s)/gi, "Sainte")
+    .replace(/\s+/g, " ")
+    .trim();
+  const explicitCp = String(explicitPostcode || "").trim();
+  const cpMatch = cleaned.match(/\b(\d{5})\b/);
+  const postcode = /^\d{5}$/.test(explicitCp) ? explicitCp : (cpMatch ? cpMatch[1] : "");
+  return { query: cleaned, postcode };
+}
+
+// Determine whether the top geocoding candidate is sufficiently confident and unambiguous.
+export function isUnambiguousGeocode(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return false;
+  const top = candidates[0];
+  const topScore = Number(top && top.score) || 0;
+  if (topScore < 0.75) return false;
+  if (candidates.length === 1) return true;
+  const secondScore = Number(candidates[1] && candidates[1].score) || 0;
+  return topScore - secondScore >= 0.15;
+}
+
 // Address geocoding returning ranked candidates for manual validation when ambiguous.
 export async function geocodeAddressCandidates(query, postcode = "", limit = 5) {
-  const q = String(query || "").trim();
+  const normalized = normalizeFrenchAddressQuery(query, postcode);
+  const q = normalized.query;
   if (q.length < 3) return [];
-  const cp = String(postcode || "").trim();
+  const cp = normalized.postcode;
   const safeLimit = Math.min(Math.max(1, Number(limit) || 5), 5);
 
   const runSearch = async (withPostcode) => {

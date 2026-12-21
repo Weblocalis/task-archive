@@ -265,7 +265,9 @@ import worker from "../cloud/worker.js";
 import {
   computeItinerary,
   evaluateCandidateInsertion,
-  DEFAULT_ITINERARY_SETTINGS
+  DEFAULT_ITINERARY_SETTINGS,
+  normalizeFrenchAddressQuery,
+  isUnambiguousGeocode
 } from "../cloud/itinerary.js";
 
 const DOMPIERRE = { address: "1 rue des Alouettes", postcode: "17139", city: "Dompierre-sur-Mer", latitude: 46.18681, longitude: -1.0588 };
@@ -593,6 +595,128 @@ test("itinerary #14: enforces auth (401) and keeps steps, legs, and summary cohe
     const after = await del.json();
     assert.equal(after.itinerary.steps.length, 1);
     assert.equal(after.itinerary.legs.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("simplified address: normalizes abbreviations, curly apostrophes, accents, and extracts postcode", () => {
+  const r1 = normalizeFrenchAddressQuery("7 Av. Edith Piaf, Saint-Palais-sur-Mer, 17420");
+  assert.equal(r1.query, "7 Avenue Edith Piaf Saint-Palais-sur-Mer 17420");
+  assert.equal(r1.postcode, "17420");
+
+  const r2 = normalizeFrenchAddressQuery("12 Bd. Jean Jaurès, Orléans, 45000");
+  assert.equal(r2.query, "12 Boulevard Jean Jaurès Orléans 45000");
+  assert.equal(r2.postcode, "45000");
+
+  const r3 = normalizeFrenchAddressQuery("1 Rue de l’Église, Paris, 75015");
+  assert.equal(r3.query, "1 Rue de l'Église Paris 75015");
+  assert.equal(r3.postcode, "75015");
+
+  const r4 = normalizeFrenchAddressQuery("1 Rue de la Gare");
+  assert.equal(r4.postcode, "");
+});
+
+test("simplified address: detects unambiguous vs ambiguous geocoding results", () => {
+  assert.equal(isUnambiguousGeocode([{ score: 0.83 }]), true);
+  assert.equal(isUnambiguousGeocode([{ score: 0.83 }, { score: 0.61 }]), true);
+  assert.equal(isUnambiguousGeocode([{ score: 0.98 }, { score: 0.98 }]), false);
+  assert.equal(isUnambiguousGeocode([{ score: 0.59 }]), false);
+  assert.equal(isUnambiguousGeocode([]), false);
+});
+
+test("simplified form API: saves Valérie with pasted full address, handles accents, and refuses to mark ambiguous address as verified", async () => {
+  const env = makeInMemoryEnv("mobile-tok");
+  const auth = { authorization: "Bearer mobile-tok", "content-type": "application/json" };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("router.project-osrm.org")) {
+      return new Response(JSON.stringify({ routes: [{ distance: 81400, duration: 4620 }] }), { status: 200 });
+    }
+    if (s.includes("api-adresse.data.gouv.fr")) {
+      if (s.includes("Alouettes") || s.toLowerCase().includes("alouettes")) {
+        return new Response(JSON.stringify({
+          features: [{ geometry: { coordinates: [-1.058804, 46.186806] }, properties: { label: "1 Rue des Alouettes 17139 Dompierre-sur-Mer", name: "1 Rue des Alouettes", postcode: "17139", city: "Dompierre-sur-Mer", score: 0.82, type: "housenumber" } }]
+        }), { status: 200 });
+      }
+      if (s.includes("Edith") && s.includes("Avenue")) {
+        return new Response(JSON.stringify({
+          features: [{ geometry: { coordinates: [-1.085604, 45.653858] }, properties: { label: "7 Avenue Edith Piaf 17420 Saint-Palais-sur-Mer", name: "7 Avenue Edith Piaf", postcode: "17420", city: "Saint-Palais-sur-Mer", score: 0.83, type: "housenumber" } }]
+        }), { status: 200 });
+      }
+      if (decodeURIComponent(s).includes("Église")) {
+        return new Response(JSON.stringify({
+          features: [
+            { geometry: { coordinates: [2.288, 48.842] }, properties: { label: "1 Rue de l'Église 75015 Paris", name: "1 Rue de l'Église", postcode: "75015", city: "Paris", score: 0.83, type: "housenumber" } },
+            { geometry: { coordinates: [2.289, 48.843] }, properties: { label: "1 Impasse de l'Église 75015 Paris", name: "1 Impasse de l'Église", postcode: "75015", city: "Paris", score: 0.61, type: "housenumber" } }
+          ]
+        }), { status: 200 });
+      }
+      if (s.includes("Gare")) {
+        return new Response(JSON.stringify({
+          features: [
+            { geometry: { coordinates: [55.489, -20.893] }, properties: { label: "1 Rue de la Gare 97490 Saint-Denis", postcode: "97490", city: "Saint-Denis", score: 0.98 } },
+            { geometry: { coordinates: [-0.46, 46.321] }, properties: { label: "1 Rue de la Gare 79000 Niort", postcode: "79000", city: "Niort", score: 0.98 } }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ features: [] }), { status: 200 });
+    }
+    throw new Error("unexpected fetch: " + s);
+  };
+
+  try {
+    // 1. Add first mission with lowercase full address (no separate city/postcode)
+    const r1 = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "Marc", address: "1 rue des alouettes, Dompierre sur mer, 17139", date: "2026-12-30", startTime: "10:00" })
+    }), env);
+    assert.equal(r1.status, 201);
+    const d1 = await r1.json();
+    assert.equal(d1.intervention.postcode, "17139");
+    assert.equal(d1.intervention.city, "Dompierre-sur-Mer");
+    assert.equal(d1.intervention.geocodeVerified, true);
+
+    // 2. Add Valérie with abbreviated full address ("7 Av. Edith Piaf...")
+    const r2 = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "Valérie", address: "7 Av. Edith Piaf, Saint-Palais-sur-Mer, 17420", date: "2026-12-31", startTime: "09:00" })
+    }), env);
+    assert.equal(r2.status, 201);
+    const d2 = await r2.json();
+    assert.equal(d2.intervention.title, "Valérie");
+    assert.equal(d2.intervention.postcode, "17420");
+    assert.equal(d2.intervention.city, "Saint-Palais-sur-Mer");
+    assert.equal(d2.intervention.geocodeVerified, true);
+    // Integrated into itinerary with previous mission as origin
+    const step2 = d2.itinerary.steps[1];
+    assert.equal(step2.title, "Valérie");
+    assert.equal(step2.origin.interventionId, d1.id);
+    assert.equal(step2.leg.distanceKm, 81.4);
+    assert.equal(step2.leg.durationMinutes, 77);
+    assert.ok(step2.recommendedDepartureTime);
+
+    // 3. Accented address with curly apostrophe
+    const r3 = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "Claire", address: "1 Rue de l’Église, Paris, 75015", date: "2027-01-02", startTime: "14:00" })
+    }), env);
+    assert.equal(r3.status, 201);
+    const d3 = await r3.json();
+    assert.equal(d3.intervention.city, "Paris");
+    assert.equal(d3.intervention.geocodeVerified, true);
+
+    // 4. Ambiguous address must NOT be marked verified or assigned random coords
+    const r4 = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ title: "Ambigu", address: "1 Rue de la Gare", date: "2027-01-03", startTime: "10:00" })
+    }), env);
+    assert.equal(r4.status, 201);
+    const d4 = await r4.json();
+    assert.equal(d4.intervention.geocodeVerified, false);
+    assert.equal(d4.intervention.latitude, null);
+    assert.equal(d4.intervention.longitude, null);
   } finally {
     globalThis.fetch = origFetch;
   }
