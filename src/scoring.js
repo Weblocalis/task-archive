@@ -21,15 +21,42 @@ export function haversineKm(from, to) {
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function scoreMission(mission, distanceKm, settings) {
+export function scoreMission(mission, distanceKm, settings = {}) {
   const amount = (mission.amountEUR === null || mission.amountEUR === undefined || mission.amountEUR === "") ? NaN : Number(mission.amountEUR);
   const duration = (mission.durationHours === null || mission.durationHours === undefined || mission.durationHours === "") ? NaN : Number(mission.durationHours);
-  const valid = Number.isFinite(amount) && amount > 0 && Number.isFinite(duration) && duration > 0 && distanceKm !== null && Number.isFinite(distanceKm) && distanceKm >= 0;
+  const distValid = distanceKm !== null && distanceKm !== undefined && Number.isFinite(distanceKm) && distanceKm >= 0;
+  const roadFactor = settings.roadDistanceFactor ?? 1.3;
+  const valid = Number.isFinite(amount) && amount > 0 && Number.isFinite(duration) && duration > 0 && distValid;
   if (!valid) {
-    return { ...mission, distanceKm, roundTripKm: (distanceKm === null || !Number.isFinite(distanceKm)) ? null : Math.round(distanceKm * 2 * 10) / 10, estimatedTravelHours: null, estimatedTravelCostEUR: null, netEUR: null, effectiveHourlyEUR: null, score: null, rankLabel: "Données insuffisantes" };
+    const missingFields = [];
+    const reasons = [];
+    if (!Number.isFinite(amount) || amount <= 0) {
+      missingFields.push("rémunération");
+      reasons.push("Rémunération absente ou nulle");
+    }
+    if (!Number.isFinite(duration) || duration <= 0) {
+      missingFields.push("durée");
+      reasons.push("Durée absente ou nulle");
+    }
+    if (!distValid) {
+      missingFields.push(mission.postcode ? "distance" : "code postal");
+      reasons.push(mission.postcode ? "Adresse/code postal non géocodé" : "Code postal absent");
+    }
+    return {
+      ...mission,
+      distanceKm: distValid ? Math.round(distanceKm * roadFactor * 10) / 10 : null,
+      roundTripKm: null,
+      estimatedTravelHours: null,
+      estimatedTravelCostEUR: null,
+      netEUR: null,
+      effectiveHourlyEUR: null,
+      score: null,
+      rankLabel: "Données insuffisantes",
+      missingFields,
+      exclusionReason: reasons.join(" · ")
+    };
   }
 
-  const roadFactor = settings.roadDistanceFactor ?? 1.3;
   const oneWayRoadKm = distanceKm * roadFactor;
   const roundTripKm = oneWayRoadKm * 2;
   const speed = settings.averageSpeedKmh ?? 60;
@@ -53,7 +80,9 @@ export function scoreMission(mission, distanceKm, settings) {
     netEUR: Math.round(net * 100) / 100,
     effectiveHourlyEUR: Math.round(hourly * 100) / 100,
     score,
-    rankLabel
+    rankLabel,
+    missingFields: [],
+    exclusionReason: null
   };
 }
 

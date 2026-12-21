@@ -18,7 +18,7 @@ import {
   dispatchAlertNotification
 } from "./alerts.js";
 
-const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
+const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","missingFields","exclusionReason","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
 const GEO_TIMEOUT_MS = 4000;
@@ -140,12 +140,40 @@ export function validateSettings(input) {
 
 export function computeMissionMetrics(mission, straightDistance, settings, destPostcode = "") {
   const resolvedSettings = { ...SETTINGS_DEFAULTS, ...(settings || {}) };
+  const originCp = String(resolvedSettings.postcode || "").trim();
+  const cp = String(destPostcode || (mission && mission.postcode) || "").trim();
   const amount = toFiniteNumber(mission && mission.amountEUR);
   const duration = toFiniteNumber(mission && mission.durationHours);
   const distValid = straightDistance !== null && straightDistance !== undefined && Number.isFinite(straightDistance) && straightDistance >= 0;
   if (!distValid || amount === null || amount <= 0 || duration === null || duration <= 0) {
+    const missingFields = [];
+    const reasons = [];
+    if (amount === null || amount <= 0) {
+      missingFields.push("rémunération");
+      reasons.push("Rémunération absente ou nulle");
+    }
+    if (duration === null || duration <= 0) {
+      missingFields.push("durée");
+      reasons.push("Durée absente ou nulle");
+    }
+    if (!distValid) {
+      if (!cp) {
+        missingFields.push("code postal");
+        reasons.push("Code postal absent");
+      } else if (!/^\d{5}$/.test(cp)) {
+        missingFields.push("code postal invalide");
+        reasons.push("Code postal invalide");
+      } else if (!originCp) {
+        missingFields.push("code postal de départ");
+        reasons.push("Code postal de départ non configuré");
+      } else {
+        missingFields.push("géocodage");
+        reasons.push("Code postal non géocodé (distance non calculable)");
+      }
+    }
     return {
       ...mission,
+      classicOriginPostcode: originCp || null,
       distanceKm: distValid ? Math.round(straightDistance * resolvedSettings.roadDistanceFactor * 10) / 10 : null,
       roundTripKm: null,
       estimatedTravelHours: null,
@@ -154,7 +182,9 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
       netEUR: null,
       effectiveHourlyEUR: null,
       score: null,
-      rankLabel: "Données insuffisantes"
+      rankLabel: "Données insuffisantes",
+      missingFields,
+      exclusionReason: reasons.join(" · ")
     };
   }
   const distanceKm = straightDistance * resolvedSettings.roadDistanceFactor;
@@ -164,7 +194,6 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
   const travelCost = fuelCost + roundTripKm * resolvedSettings.extraCostPerKmEUR + resolvedSettings.roundTripTollsEUR;
   const netEUR = Math.round((amount - travelCost) * 100) / 100;
   const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
-  const cp = String(destPostcode || (mission && mission.postcode) || "").trim();
   const missionDepartment = cp.slice(0, 2);
   const allowed = String(resolvedSettings.allowedDepartments || "").split(",").filter(Boolean);
   const outsideDepartment = allowed.length > 0 && !allowed.includes(missionDepartment);
@@ -179,6 +208,7 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
           : "À considérer";
   return {
     ...mission,
+    classicOriginPostcode: originCp || null,
     distanceKm: Math.round(distanceKm * 10) / 10,
     roundTripKm: Math.round(roundTripKm * 10) / 10,
     estimatedTravelHours: Math.round(travelHours * 100) / 100,
@@ -187,7 +217,9 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
     netEUR,
     effectiveHourlyEUR,
     score: Math.round(Math.max(0, effectiveHourlyEUR) * 2 - distanceKm * 0.15),
-    rankLabel
+    rankLabel,
+    missingFields: [],
+    exclusionReason: null
   };
 }
 
@@ -195,7 +227,7 @@ async function cloudScore(mission, env, cache, settings) {
   const postcode = String(settings.postcode || env.HOME_POSTCODE || "").trim();
   const destPostcode = String(mission.postcode || "").trim();
   if (!postcode || !destPostcode) {
-    return computeMissionMetrics(mission, null, settings, destPostcode);
+    return computeMissionMetrics(mission, null, { ...settings, postcode }, destPostcode);
   }
   let straightDistance = null;
   if (postcode === destPostcode) {
@@ -206,11 +238,8 @@ async function cloudScore(mission, env, cache, settings) {
       cloudCoordinates(destPostcode, cache)
     ]);
     straightDistance = cloudDistanceKm(base, destination);
-    if (straightDistance === null && toFiniteNumber(mission.distanceKm) !== null) {
-      return mission;
-    }
   }
-  return computeMissionMetrics(mission, straightDistance, settings, destPostcode);
+  return computeMissionMetrics(mission, straightDistance, { ...settings, postcode }, destPostcode);
 }
 async function ingest(request, env) {
   const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";

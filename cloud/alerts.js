@@ -97,12 +97,17 @@ export function formatTelegramAlertMessage(alertItem) {
     city: m.city
   });
 
+  const classicInfo = Number.isFinite(ev.classicEffectiveHourlyEUR)
+    ? `📌 Classique (${ev.classicOriginPostcode ? `depuis ${escapeHtml(ev.classicOriginPostcode)}` : "base"}) : ${formatEuro(ev.classicEffectiveHourlyEUR)}/h${ev.classicRankLabel ? ` (${escapeHtml(ev.classicRankLabel)})` : ""}`
+    : (ev.classicRankLabel ? `📌 Classique : ${escapeHtml(ev.classicRankLabel)}` : "");
+
   const lines = [
     `${icon} <b>${escapeHtml(ev.verdict || "Nouvelle mission")}</b>`,
     `<b>${escapeHtml(m.title || "Mission TaskRabbit")}</b>${m.postcode ? ` (${escapeHtml(m.postcode)})` : ""}`,
     `🗓 ${escapeHtml(when + durLabel)}`,
-    `💶 Brut : <b>${formatEuro(ev.amountEUR)}</b> · Net marginal : <b>${formatEuro(ev.marginalNetEUR)}</b> · Taux : <b>${formatEuro(ev.marginalHourlyEUR)}/h</b>`,
-    `🛣 Détour : <b>${escapeHtml(detourStr)}</b>${escapeHtml(originHint)}`,
+    `💶 Brut : <b>${formatEuro(ev.amountEUR)}</b> · Net marginal : <b>${formatEuro(ev.marginalNetEUR)}</b> · Taux marginal : <b>${formatEuro(ev.marginalHourlyEUR)}/h</b>`,
+    `🛣 Détour : <b>${escapeHtml(detourStr)}</b>${escapeHtml(originHint)}${ev.routingEstimated ? " (estimation Haversine)" : ""}`,
+    classicInfo,
     ev.reason ? `ℹ️ ${escapeHtml(ev.reason)}` : ""
   ].filter(Boolean);
 

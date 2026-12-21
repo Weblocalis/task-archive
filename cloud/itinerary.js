@@ -955,7 +955,9 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
 
         if (prevActiveOrCompleted && prevEndUtcMs !== null && startUtcMs !== null && bufferAfterTravelMinutes !== null && bufferAfterTravelMinutes >= 60) {
           const fromParts = utcMsToParisParts(prevEndUtcMs);
-          const toParts = utcMsToParisParts(recommendedDepartureUtcMs ?? startUtcMs);
+          const depUtcMs = recommendedDepartureUtcMs ?? startUtcMs;
+          const toParts = utcMsToParisParts(depUtcMs);
+          const windowBeforeDepartureMinutes = Math.max(0, Math.round((depUtcMs - prevEndUtcMs) / 60000));
           freeWindows.push({
             afterInterventionId: prevActiveOrCompleted.id,
             beforeInterventionId: item.id,
@@ -963,6 +965,11 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
             fromTime: fromParts.time,
             toDate: toParts.date,
             toTime: toParts.time,
+            totalGapMinutes: freeTimeMinutes,
+            travelMinutes: leg.durationMinutes,
+            netAvailableMinutes: bufferAfterTravelMinutes,
+            safetyMarginMinutes: marginMin,
+            windowBeforeDepartureMinutes,
             durationMinutes: bufferAfterTravelMinutes,
             originLabel: origin.shortLabel,
             originLatitude: origin.latitude,
@@ -1011,6 +1018,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
     let netEUR = null;
     let effectiveHourlyEUR = null;
     let profitabilityLabel = "Données insuffisantes";
+    let stepExclusionReason = null;
     if (amt !== null && amt > 0 && hasDuration && (travelCostEUR !== null || !origin)) {
       const cost = travelCostEUR ?? 0;
       const travelHrs = leg ? leg.durationMinutes / 60 : 0;
@@ -1020,6 +1028,12 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
       hasAnyNet = true;
       profitabilityLabel =
         effectiveHourlyEUR < lowRate ? "Peu rentable" : effectiveHourlyEUR >= highRate ? "Très rentable" : "À considérer";
+    } else {
+      const missingParts = [];
+      if (amt === null || amt <= 0) missingParts.push("montant absent");
+      if (!hasDuration) missingParts.push("durée absente");
+      if (origin && travelCostEUR === null) missingParts.push("trajet non calculable (GPS manquant)");
+      stepExclusionReason = missingParts.length ? missingParts.join(" · ") : null;
     }
 
     const recDep = recommendedDepartureUtcMs !== null ? utcMsToParisParts(recommendedDepartureUtcMs) : null;
@@ -1039,10 +1053,13 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
       earliestArrivalTime: earArr ? earArr.time : null,
       freeTimeMinutes,
       bufferAfterTravelMinutes,
+      safetyMarginMinutes: marginMin,
+      marginAfterSafetyMinutes: bufferAfterTravelMinutes !== null ? bufferAfterTravelMinutes - marginMin : null,
       travelCostEUR,
       netEUR,
       effectiveHourlyEUR,
       profitabilityLabel,
+      exclusionReason: stepExclusionReason,
       alerts,
       planningState: hasError ? "conflict" : hasRisk ? "risk" : "ok"
     });
@@ -1116,6 +1133,12 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
       address: candidate.address || "",
       city: candidate.city || "",
       rankLabel: candidate.rankLabel || "",
+      classicOriginPostcode: candidate.classicOriginPostcode || costSettings.postcode || null,
+      classicDistanceKm: toNum(candidate.distanceKm),
+      classicTravelCostEUR: toNum(candidate.estimatedTravelCostEUR),
+      classicNetEUR: toNum(candidate.netEUR),
+      classicEffectiveHourlyEUR: toNum(candidate.effectiveHourlyEUR),
+      classicRankLabel: candidate.rankLabel || "",
       latitude: hasCoords ? candLat : null,
       longitude: hasCoords ? candLon : null,
       date: sched ? sched.date : null,
@@ -1127,11 +1150,14 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
       compatible: false,
       legIn: null,
       legOut: null,
+      routingEstimated: false,
+      routingSource: "none",
       deltaDistanceKm: null,
       deltaTravelMinutes: null,
       deltaTravelCostEUR: null,
       marginalNetEUR: null,
       marginalHourlyEUR: null,
+      safetyMarginMinutes: marginMin,
       prevStep: null,
       nextStep: null,
       nextImpactAlert: null
@@ -1163,6 +1189,46 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   const legOut = nextDest ? await resolveLeg(candPoint, nextDest) : null;
   const directLeg = prevOrigin && nextDest ? await resolveLeg(prevOrigin, nextDest) : null;
 
+  if ((prevOrigin && !legIn) || (nextDest && !legOut) || (prevOrigin && nextDest && !directLeg)) {
+    return {
+      taskId: candidate.taskId || null,
+      title: candidate.title || "Mission",
+      url: candidate.url || "",
+      postcode: candidate.postcode || "",
+      address: candidate.address || "",
+      city: candidate.city || "",
+      rankLabel: candidate.rankLabel || "",
+      classicOriginPostcode: candidate.classicOriginPostcode || costSettings.postcode || null,
+      classicDistanceKm: toNum(candidate.distanceKm),
+      classicTravelCostEUR: toNum(candidate.estimatedTravelCostEUR),
+      classicNetEUR: toNum(candidate.netEUR),
+      classicEffectiveHourlyEUR: toNum(candidate.effectiveHourlyEUR),
+      classicRankLabel: candidate.rankLabel || "",
+      latitude: candLat,
+      longitude: candLon,
+      date: sched.date,
+      startTime: sched.time,
+      durationMinutes: candDurationMin,
+      amountEUR,
+      verdict: "Données insuffisantes",
+      reason: "Trajet intermédiaire non calculable (données de routage indisponibles).",
+      compatible: false,
+      legIn,
+      legOut,
+      routingEstimated: false,
+      routingSource: "none",
+      deltaDistanceKm: null,
+      deltaTravelMinutes: null,
+      deltaTravelCostEUR: null,
+      marginalNetEUR: null,
+      marginalHourlyEUR: null,
+      safetyMarginMinutes: marginMin,
+      prevStep: prevStep ? { id: prevStep.id, title: prevStep.title, date: prevStep.date, startTime: prevStep.startTime } : null,
+      nextStep: nextStep ? { id: nextStep.id, title: nextStep.title, date: nextStep.date, startTime: nextStep.startTime } : null,
+      nextImpactAlert: null
+    };
+  }
+
   const inDist = legIn ? legIn.distanceKm : 0;
   const inMin = legIn ? legIn.durationMinutes : 0;
   const outDist = legOut ? legOut.distanceKm : 0;
@@ -1177,6 +1243,16 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   const marginalNetEUR = Math.round((amountEUR - deltaTravelCostEUR) * 100) / 100;
   const effectiveAddedHours = durationHours + Math.max(0, deltaTravelMinutes) / 60;
   const marginalHourlyEUR = Math.round((marginalNetEUR / Math.max(0.1, effectiveAddedHours)) * 100) / 100;
+
+  const activeLegs = [legIn, legOut, directLeg].filter(Boolean);
+  const routingEstimated = activeLegs.some((l) => Boolean(l.estimated));
+  const routingSource = routingEstimated
+    ? "estimate"
+    : activeLegs.some((l) => l.provider === "osrm")
+      ? "osrm"
+      : activeLegs.some((l) => l.provider === "same-point")
+        ? "same-point"
+        : "none";
 
   // Temporal & travel feasibility checks against previous and next missions
   let incompatibleReason = null;
@@ -1254,6 +1330,12 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
     address: candidate.address || "",
     city: candidate.city || "",
     rankLabel: candidate.rankLabel || "",
+    classicOriginPostcode: candidate.classicOriginPostcode || costSettings.postcode || null,
+    classicDistanceKm: toNum(candidate.distanceKm),
+    classicTravelCostEUR: toNum(candidate.estimatedTravelCostEUR),
+    classicNetEUR: toNum(candidate.netEUR),
+    classicEffectiveHourlyEUR: toNum(candidate.effectiveHourlyEUR),
+    classicRankLabel: candidate.rankLabel || "",
     latitude: candLat,
     longitude: candLon,
     date: sched.date,
@@ -1265,11 +1347,14 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
     compatible: !incompatibleReason,
     legIn,
     legOut,
+    routingEstimated,
+    routingSource,
     deltaDistanceKm,
     deltaTravelMinutes,
     deltaTravelCostEUR,
     marginalNetEUR,
     marginalHourlyEUR,
+    safetyMarginMinutes: marginMin,
     prevStep: prevStep ? { id: prevStep.id, title: prevStep.title, date: prevStep.date, startTime: prevStep.startTime } : null,
     nextStep: nextStep ? { id: nextStep.id, title: nextStep.title, date: nextStep.date, startTime: nextStep.startTime } : null,
     nextImpactAlert

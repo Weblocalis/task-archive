@@ -1339,6 +1339,191 @@ test("navigation & alerts dashboard: includes Google Maps + Waze buttons, alert 
   assert.ok(DASHBOARD.includes('id="loadAlertsHistoryBtn"'));
 });
 
+test("audit: distinguishes classic Orléans profitability from nomadic marginal profitability without double-counting", async () => {
+  // Classic mode from Orléans (45000): Rochefort is ~275 km straight line -> Hors rayon, low/negative net/h
+  const classic = computeMissionMetrics(
+    { taskId: "rf-audit", title: "Montage cuisine Rochefort", postcode: "17300", amountEUR: 95, durationHours: 2 },
+    275,
+    baseCloudSettings,
+    "17300"
+  );
+  assert.equal(classic.classicOriginPostcode, "45000");
+  assert.equal(classic.rankLabel, "Hors rayon");
+  assert.ok(classic.effectiveHourlyEUR < 0);
+
+  // Nomadic itinerary anchored at Dompierre-sur-Mer (17139) -> Saint-Palais (17420)
+  const itinerary = await computeItinerary([
+    { id: "d1", title: "Dompierre", ...DOMPIERRE, date: "2026-12-30", startTime: "08:00", durationMinutes: 60, amountEUR: 75, status: "acceptée" },
+    { id: "d2", title: "Saint-Palais", ...SAINT_PALAIS, date: "2026-12-30", startTime: "16:00", durationMinutes: 60, amountEUR: 90, status: "acceptée" }
+  ], DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, makeMockRouter(() => ({
+    distanceKm: 80.4, durationMinutes: 75, provider: "osrm", source: "live", estimated: false, warning: null
+  })));
+
+  // Evaluate Rochefort inserted between Dompierre and Saint-Palais (detour +9.6 km, +10 min)
+  const ev = await evaluateCandidateInsertion(
+    { ...classic, ...ROCHEFORT, scheduledAt: "2026-12-30T11:30:00" },
+    itinerary,
+    baseCloudSettings,
+    makeMockRouter((from, to) => {
+      if (Math.abs(from.latitude - DOMPIERRE.latitude) < 0.01 && Math.abs(to.latitude - ROCHEFORT.latitude) < 0.01) {
+        return { distanceKm: 42.0, durationMinutes: 40, provider: "osrm", source: "live", estimated: false, warning: null };
+      }
+      if (Math.abs(from.latitude - ROCHEFORT.latitude) < 0.01 && Math.abs(to.latitude - SAINT_PALAIS.latitude) < 0.01) {
+        return { distanceKm: 48.0, durationMinutes: 45, provider: "osrm", source: "live", estimated: false, warning: null };
+      }
+      return { distanceKm: 80.4, durationMinutes: 75, provider: "osrm", source: "live", estimated: false, warning: null };
+    })
+  );
+
+  // Delta = 42 + 48 - 80.4 = 9.6 km; deltaMinutes = 40 + 45 - 75 = 10 min
+  assert.equal(ev.deltaDistanceKm, 9.6);
+  assert.equal(ev.deltaTravelMinutes, 10);
+  // Cost for 9.6 km at (8*1.8/100 + 0.15 = 0.294 EUR/km) = 2.82 EUR -> marginal net = 92.18 EUR
+  assert.equal(ev.deltaTravelCostEUR, 2.82);
+  assert.equal(ev.marginalNetEUR, 92.18);
+  // Added time = 2h + 10/60h = 2.1667h -> 92.18 / 2.1667 = 42.54 EUR/h
+  assert.equal(ev.marginalHourlyEUR, 42.54);
+  assert.equal(ev.verdict, "Rentabilité améliorée par regroupement");
+  assert.equal(ev.routingSource, "osrm");
+  assert.equal(ev.routingEstimated, false);
+  // Classic snapshot preserved side by side without mixing
+  assert.equal(ev.classicOriginPostcode, "45000");
+  assert.equal(ev.classicRankLabel, "Hors rayon");
+  assert.equal(ev.classicEffectiveHourlyEUR, classic.effectiveHourlyEUR);
+});
+
+test("audit: free window separates total gap (17h50), travel (1h15), net available (16h35), margin (20min), and window before departure (16h15 for 15:10 -> 07:25)", async () => {
+  const res = await computeItinerary([
+    { id: "p1", title: "Marc", ...DOMPIERRE, date: "2026-12-30", startTime: "11:00", durationMinutes: 250, amountEUR: 150, status: "acceptée" }, // ends 15:10
+    { id: "p2", title: "Valérie", ...SAINT_PALAIS, date: "2026-12-31", startTime: "09:00", durationMinutes: 120, amountEUR: 110, status: "acceptée" } // 09:00 - 11:00
+  ], { ...DEFAULT_ITINERARY_SETTINGS, safetyMarginMinutes: 20 }, baseCloudSettings, makeMockRouter(() => ({
+    distanceKm: 80.4,
+    durationMinutes: 75, // 1 h 15
+    provider: "osrm",
+    source: "live",
+    cached: false,
+    estimated: false,
+    calculatedAt: "2026-12-29T10:00:00.000Z",
+    geometry: { type: "LineString", coordinates: [[DOMPIERRE.longitude, DOMPIERRE.latitude], [SAINT_PALAIS.longitude, SAINT_PALAIS.latitude]] },
+    warning: null
+  })));
+
+  assert.equal(res.steps[0].endTime, "15:10");
+  assert.equal(res.steps[1].recommendedDepartureDate, "2026-12-31");
+  assert.equal(res.steps[1].recommendedDepartureTime, "07:25");
+  assert.equal(res.steps[1].freeTimeMinutes, 1070); // 17 h 50
+  assert.equal(res.steps[1].bufferAfterTravelMinutes, 995); // 16 h 35
+  assert.equal(res.steps[1].marginAfterSafetyMinutes, 975); // 16 h 15
+
+  assert.equal(res.freeWindows.length, 1);
+  const w = res.freeWindows[0];
+  assert.equal(w.fromTime, "15:10");
+  assert.equal(w.toTime, "07:25");
+  assert.equal(w.totalGapMinutes, 1070); // 17 h 50
+  assert.equal(w.travelMinutes, 75); // 1 h 15
+  assert.equal(w.netAvailableMinutes, 995); // 16 h 35
+  assert.equal(w.safetyMarginMinutes, 20);
+  assert.equal(w.windowBeforeDepartureMinutes, 975); // 16 h 15 matching 15:10 -> 07:25
+  assert.equal(res.legs[0].calculatedAt, "2026-12-29T10:00:00.000Z");
+});
+
+test("audit: explicit exclusionReason & missingFields on insufficient-data missions in scoring, worker D1, and itinerary", async () => {
+  const noPay = scoreMission({ taskId: "x1", amountEUR: null, durationHours: 2, postcode: "45000" }, 10, {});
+  assert.equal(noPay.rankLabel, "Données insuffisantes");
+  assert.deepEqual(noPay.missingFields, ["rémunération"]);
+  assert.ok(noPay.exclusionReason.includes("Rémunération"));
+
+  const noCoord = computeMissionMetrics({ taskId: "x2", amountEUR: 80, durationHours: 2, postcode: "45000" }, null, baseCloudSettings, "45000");
+  assert.equal(noCoord.rankLabel, "Données insuffisantes");
+  assert.deepEqual(noCoord.missingFields, ["géocodage"]);
+  assert.ok(noCoord.exclusionReason.includes("géocodé"));
+
+  const noCp = computeMissionMetrics({ taskId: "x3", amountEUR: 80, durationHours: 2, postcode: "" }, null, baseCloudSettings, "");
+  assert.equal(noCp.rankLabel, "Données insuffisantes");
+  assert.deepEqual(noCp.missingFields, ["code postal"]);
+
+  const env = makeInMemoryEnv("audit-tok");
+  const auth = { authorization: "Bearer audit-tok", "content-type": "application/json" };
+  const ing = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      snapshot: true,
+      missions: [
+        { taskId: "ok-1", title: "Montage OK", postcode: "45000", durationHours: 2, amountEUR: 90, scheduledAt: "2026-12-30T10:00:00" },
+        { taskId: "miss-pay", title: "Sans prix", postcode: "45000", durationHours: 2, amountEUR: null, scheduledAt: "2026-12-30T12:00:00" }
+      ]
+    })
+  }), env);
+  assert.equal(ing.status, 200);
+  const { missions } = await (await worker.fetch(new Request("https://local/api/missions"), env)).json();
+  const savedMissing = missions.find((m) => m.taskId === "miss-pay");
+  assert.equal(savedMissing.rankLabel, "Données insuffisantes");
+  assert.ok(savedMissing.exclusionReason.includes("Rémunération"));
+});
+
+test("audit: Telegram alert threshold (25 €/h) evaluates Hors rayon missions in nomadic mode independently of classic 20/30 thresholds", async () => {
+  const itinerary = await computeItinerary([
+    { id: "d1", title: "Dompierre", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" }
+  ], DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, makeMockRouter());
+
+  // Mission at Rochefort marked "Hors rayon" from Orléans (classic 12 €/h), yet 35 €/h marginally from Dompierre
+  const horsRayonCand = {
+    taskId: "hr-good",
+    title: "PAX Rochefort",
+    ...ROCHEFORT,
+    postcode: "17300",
+    classicOriginPostcode: "45000",
+    rankLabel: "Hors rayon",
+    effectiveHourlyEUR: 12,
+    netEUR: 35,
+    scheduledAt: "2026-12-30T13:00:00",
+    durationHours: 2,
+    amountEUR: 95
+  };
+
+  const alerts25 = await selectQualifyingMissionAlerts([horsRayonCand], itinerary, {
+    ...baseCloudSettings,
+    alertsEnabled: true,
+    lowHourlyRateEUR: 20,
+    highHourlyRateEUR: 30,
+    alertMinHourlyEUR: 25
+  }, { routeLegFn: makeMockRouter() });
+  assert.equal(alerts25.length, 1);
+  assert.ok(alerts25[0].evaluation.marginalHourlyEUR >= 25);
+  assert.equal(alerts25[0].evaluation.classicEffectiveHourlyEUR, 12);
+
+  const tgMsg = formatTelegramAlertMessage({ mission: horsRayonCand, evaluation: alerts25[0].evaluation });
+  assert.ok(tgMsg.includes("Taux marginal"));
+  assert.ok(tgMsg.includes("Classique (depuis 45000)"));
+
+  // Raising alertMinHourlyEUR to 45 €/h excludes it without altering classic 20/30 thresholds
+  const alerts45 = await selectQualifyingMissionAlerts([horsRayonCand], itinerary, {
+    ...baseCloudSettings,
+    alertsEnabled: true,
+    lowHourlyRateEUR: 20,
+    highHourlyRateEUR: 30,
+    alertMinHourlyEUR: 45
+  }, { routeLegFn: makeMockRouter() });
+  assert.equal(alerts45.length, 0);
+});
+
+test("audit: dashboard ships valid JS, distinct classic/nomadic labels, coherent free window text, and all 3 threshold controls", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+  assert.ok(DASHBOARD.includes("Meilleur taux net/h (classique)"));
+  assert.ok(DASHBOARD.includes("Seuil classique « Peu rentable / À considérer » (€/h)"));
+  assert.ok(DASHBOARD.includes("Seuil classique « Très rentable » (€/h)"));
+  assert.ok(DASHBOARD.includes("Seuil alerte mobile — taux marginal nomade min. (€/h)"));
+  assert.ok(m[1].includes("Créneau libre avant départ conseillé"));
+  assert.ok(m[1].includes("Temps dispo total"));
+  assert.ok(m[1].includes("Temps dispo net"));
+  assert.ok(m[1].includes("m.exclusionReason"));
+  assert.ok(m[1].includes("ev.classicEffectiveHourlyEUR"));
+});
+
+
 
 
 
