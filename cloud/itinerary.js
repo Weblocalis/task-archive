@@ -2,6 +2,7 @@
 // Implements the "Itinéraire nomade intelligent" domain logic, routing abstraction, and geocoding.
 
 export const ALLOWED_STATUSES = ["acceptée", "terminée", "annulée"];
+export const MIN_TASK_AMOUNT_EUR = 30;
 
 export const DEFAULT_ITINERARY_SETTINGS = {
   startAddress: "",
@@ -24,6 +25,35 @@ function toNum(value) {
   if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+export function evaluateTaskAmountEligibility(amountInput) {
+  const amount = toNum(amountInput);
+  if (amount === null || amount <= 0) {
+    return {
+      eligible: false,
+      excludedBelowMinimum: false,
+      amountEUR: null,
+      reasonCode: "missing-amount",
+      reason: "Rémunération absente ou nulle"
+    };
+  }
+  if (amount < MIN_TASK_AMOUNT_EUR) {
+    return {
+      eligible: false,
+      excludedBelowMinimum: true,
+      amountEUR: amount,
+      reasonCode: "below-minimum-amount",
+      reason: `Montant brut inférieur au seuil minimum (${MIN_TASK_AMOUNT_EUR} €)`
+    };
+  }
+  return {
+    eligible: true,
+    excludedBelowMinimum: false,
+    amountEUR: amount,
+    reasonCode: null,
+    reason: null
+  };
 }
 
 export function isValidCoords(lat, lon) {
@@ -1114,16 +1144,59 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
 
   const sched = parseCandidateSchedule(candidate.scheduledAt || (candidate.date && candidate.startTime ? `${candidate.date}T${candidate.startTime}` : null));
   const durationHours = toNum(candidate.durationHours) ?? (toNum(candidate.durationMinutes) !== null ? toNum(candidate.durationMinutes) / 60 : null);
-  const amountEUR = toNum(candidate.amountEUR);
+  const amountCheck = evaluateTaskAmountEligibility(candidate.amountEUR);
+  const amountEUR = amountCheck.amountEUR;
   const candLat = toNum(candidate.latitude);
   const candLon = toNum(candidate.longitude);
   const hasCoords = isValidCoords(candLat, candLon);
 
-  if (!sched || durationHours === null || durationHours <= 0 || amountEUR === null || amountEUR <= 0 || !hasCoords) {
+  if (amountCheck.excludedBelowMinimum) {
+    const excludedLabel = `Exclue (< ${MIN_TASK_AMOUNT_EUR} €)`;
+    return {
+      taskId: candidate.taskId || null,
+      title: candidate.title || "Mission",
+      url: candidate.url || "",
+      postcode: candidate.postcode || "",
+      address: candidate.address || "",
+      city: candidate.city || "",
+      rankLabel: candidate.rankLabel || excludedLabel,
+      excluded: true,
+      classicOriginPostcode: candidate.classicOriginPostcode || costSettings.postcode || null,
+      classicDistanceKm: null,
+      classicTravelCostEUR: null,
+      classicNetEUR: null,
+      classicEffectiveHourlyEUR: null,
+      classicRankLabel: candidate.rankLabel || excludedLabel,
+      latitude: hasCoords ? candLat : null,
+      longitude: hasCoords ? candLon : null,
+      date: sched ? sched.date : null,
+      startTime: sched ? sched.time : null,
+      durationMinutes: durationHours !== null && durationHours > 0 ? Math.round(durationHours * 60) : null,
+      amountEUR,
+      verdict: excludedLabel,
+      reason: `${amountCheck.reason}.`,
+      compatible: false,
+      legIn: null,
+      legOut: null,
+      routingEstimated: false,
+      routingSource: "none",
+      deltaDistanceKm: null,
+      deltaTravelMinutes: null,
+      deltaTravelCostEUR: null,
+      marginalNetEUR: null,
+      marginalHourlyEUR: null,
+      safetyMarginMinutes: marginMin,
+      prevStep: null,
+      nextStep: null,
+      nextImpactAlert: null
+    };
+  }
+
+  if (!sched || durationHours === null || durationHours <= 0 || !amountCheck.eligible || !hasCoords) {
     const missing = [];
     if (!sched) missing.push("date/heure");
     if (durationHours === null || durationHours <= 0) missing.push("durée");
-    if (amountEUR === null || amountEUR <= 0) missing.push("montant");
+    if (!amountCheck.eligible) missing.push("montant");
     if (!hasCoords) missing.push("coordonnées GPS");
     return {
       taskId: candidate.taskId || null,

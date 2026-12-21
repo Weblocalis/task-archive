@@ -2,6 +2,7 @@
 // Evaluates new collected missions against the nomadic itinerary and dispatches mobile alerts (Telegram / Webhook).
 
 import {
+  evaluateTaskAmountEligibility,
   evaluateCandidateInsertion,
   isValidCoords,
   parseCandidateSchedule
@@ -256,6 +257,7 @@ export async function selectQualifyingMissionAlerts(
   for (const m of scoredMissions || []) {
     if (!m || !m.taskId) continue;
     if (existingTaskIds.has(m.taskId) || alreadyNotifiedIds.has(m.taskId)) continue;
+    if (m.excluded || !evaluateTaskAmountEligibility(m.amountEUR).eligible) continue;
     if (m.rankLabel === "Département non autorisé") continue;
     unseen.push(m);
   }

@@ -1,3 +1,5 @@
+import { MIN_TASK_AMOUNT_EUR, evaluateTaskAmountEligibility } from "../cloud/itinerary.js";
+
 const GEOCODING_ENDPOINT = "https://api-adresse.data.gouv.fr/search/";
 
 export async function geocodePostcode(postcode) {
@@ -22,17 +24,34 @@ export function haversineKm(from, to) {
 }
 
 export function scoreMission(mission, distanceKm, settings = {}) {
-  const amount = (mission.amountEUR === null || mission.amountEUR === undefined || mission.amountEUR === "") ? NaN : Number(mission.amountEUR);
+  const amountCheck = evaluateTaskAmountEligibility(mission.amountEUR);
+  const amount = amountCheck.amountEUR;
   const duration = (mission.durationHours === null || mission.durationHours === undefined || mission.durationHours === "") ? NaN : Number(mission.durationHours);
   const distValid = distanceKm !== null && distanceKm !== undefined && Number.isFinite(distanceKm) && distanceKm >= 0;
   const roadFactor = settings.roadDistanceFactor ?? 1.3;
-  const valid = Number.isFinite(amount) && amount > 0 && Number.isFinite(duration) && duration > 0 && distValid;
+  if (amountCheck.excludedBelowMinimum) {
+    return {
+      ...mission,
+      distanceKm: distValid ? Math.round(distanceKm * roadFactor * 10) / 10 : null,
+      roundTripKm: null,
+      estimatedTravelHours: null,
+      estimatedTravelCostEUR: null,
+      netEUR: null,
+      effectiveHourlyEUR: null,
+      score: null,
+      rankLabel: `Exclue (< ${MIN_TASK_AMOUNT_EUR} €)`,
+      excluded: true,
+      missingFields: [],
+      exclusionReason: amountCheck.reason
+    };
+  }
+  const valid = amountCheck.eligible && Number.isFinite(duration) && duration > 0 && distValid;
   if (!valid) {
     const missingFields = [];
     const reasons = [];
-    if (!Number.isFinite(amount) || amount <= 0) {
+    if (!amountCheck.eligible) {
       missingFields.push("rémunération");
-      reasons.push("Rémunération absente ou nulle");
+      reasons.push(amountCheck.reason);
     }
     if (!Number.isFinite(duration) || duration <= 0) {
       missingFields.push("durée");
@@ -52,6 +71,7 @@ export function scoreMission(mission, distanceKm, settings = {}) {
       effectiveHourlyEUR: null,
       score: null,
       rankLabel: "Données insuffisantes",
+      excluded: false,
       missingFields,
       exclusionReason: reasons.join(" · ")
     };
@@ -81,6 +101,7 @@ export function scoreMission(mission, distanceKm, settings = {}) {
     effectiveHourlyEUR: Math.round(hourly * 100) / 100,
     score,
     rankLabel,
+    excluded: false,
     missingFields: [],
     exclusionReason: null
   };
