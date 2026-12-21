@@ -11,6 +11,12 @@ import {
   computeItinerary,
   evaluateCandidateInsertion
 } from "./itinerary.js";
+import {
+  ensureAlertsSchema,
+  getAlertChannelStatus,
+  selectQualifyingMissionAlerts,
+  dispatchAlertNotification
+} from "./alerts.js";
 
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
@@ -90,7 +96,7 @@ function cloudDistanceKm(from, to) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.latitude)) * Math.cos(rad(to.latitude)) * Math.sin(dLon / 2) ** 2;
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-const SETTINGS_DEFAULTS = { postcode: "", allowedDepartments: "", maxDistanceKm: 150, fuelPriceEUR: 1.8, consumptionLPer100Km: 8, extraCostPerKmEUR: 0.15, roundTripTollsEUR: 0, averageSpeedKmH: 60, roadDistanceFactor: 1.3, minHourlyRateEUR: 20, lowHourlyRateEUR: 20, highHourlyRateEUR: 30 };
+const SETTINGS_DEFAULTS = { postcode: "", allowedDepartments: "", maxDistanceKm: 150, fuelPriceEUR: 1.8, consumptionLPer100Km: 8, extraCostPerKmEUR: 0.15, roundTripTollsEUR: 0, averageSpeedKmH: 60, roadDistanceFactor: 1.3, minHourlyRateEUR: 20, lowHourlyRateEUR: 20, highHourlyRateEUR: 30, alertsEnabled: true, alertMinHourlyEUR: 25, alertIncludeRisk: false };
 async function getSettings(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
   const row = await env.DB.prepare("SELECT payload FROM mission_radar_settings WHERE id = 1").first();
@@ -101,21 +107,33 @@ function toFiniteNumber(value) {
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
 }
+function parseOptionalBool(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  if (value === "true" || value === 1 || value === "1") return true;
+  if (value === "false" || value === 0 || value === "0") return false;
+  return Boolean(value);
+}
 
 export function validateSettings(input) {
-  const numeric = ["maxDistanceKm","fuelPriceEUR","consumptionLPer100Km","extraCostPerKmEUR","roundTripTollsEUR","averageSpeedKmH","roadDistanceFactor","minHourlyRateEUR","lowHourlyRateEUR","highHourlyRateEUR"];
+  const numeric = ["maxDistanceKm","fuelPriceEUR","consumptionLPer100Km","extraCostPerKmEUR","roundTripTollsEUR","averageSpeedKmH","roadDistanceFactor","minHourlyRateEUR","lowHourlyRateEUR","highHourlyRateEUR","alertMinHourlyEUR"];
   const settings = { ...SETTINGS_DEFAULTS, postcode: String(input.postcode || "").trim(), allowedDepartments: String(input.allowedDepartments || "").trim() };
   if (settings.postcode && !/^\d{5}$/.test(settings.postcode)) throw new Error("Le code postal doit contenir 5 chiffres.");
   settings.allowedDepartments = settings.allowedDepartments.split(/[;,\s]+/).filter(Boolean).map(v => v.padStart(2,"0")).join(",");
   if (settings.allowedDepartments && settings.allowedDepartments.split(",").some(v => !/^\d{2,3}$/.test(v))) throw new Error("Départements invalides.");
   for (const key of numeric) {
-    const raw = key === "minHourlyRateEUR" && (input[key] === undefined || input[key] === null || input[key] === "")
-      ? (input.lowHourlyRateEUR ?? SETTINGS_DEFAULTS.minHourlyRateEUR)
-      : input[key];
+    let raw = input[key];
+    if (key === "minHourlyRateEUR" && (raw === undefined || raw === null || raw === "")) {
+      raw = input.lowHourlyRateEUR ?? SETTINGS_DEFAULTS.minHourlyRateEUR;
+    } else if (key === "alertMinHourlyEUR" && (raw === undefined || raw === null || raw === "")) {
+      raw = SETTINGS_DEFAULTS.alertMinHourlyEUR;
+    }
     const value = Number(raw);
     if (!Number.isFinite(value) || value < 0 || value > 10000) throw new Error("Valeur invalide : " + key);
     settings[key] = value;
   }
+  settings.alertsEnabled = parseOptionalBool(input.alertsEnabled, SETTINGS_DEFAULTS.alertsEnabled);
+  settings.alertIncludeRisk = parseOptionalBool(input.alertIncludeRisk, SETTINGS_DEFAULTS.alertIncludeRisk);
   if (settings.averageSpeedKmH < 5 || settings.roadDistanceFactor < 1 || settings.roadDistanceFactor > 3 || settings.consumptionLPer100Km > 100 || settings.highHourlyRateEUR < settings.lowHourlyRateEUR) throw new Error("Vérifie vitesse, facteur routier, consommation et seuils horaires.");
   return settings;
 }
@@ -206,6 +224,9 @@ async function ingest(request, env) {
   const now = new Date().toISOString();
   const postcodeCache = new Map();
   const settings = await getSettings(env);
+  const { results: existingRows = [] } = await env.DB.prepare("SELECT task_id FROM missions").all();
+  const existingTaskIds = new Set(existingRows.map((r) => r.task_id).filter(Boolean));
+
   const scoredMissions = await mapWithConcurrency(body.missions, GEO_CONCURRENCY, (m) => cloudScore(m, env, postcodeCache, settings));
   const statements = scoredMissions.map((m) => {
     if (!m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128) return null;
@@ -217,7 +238,63 @@ async function ingest(request, env) {
   const deleteSnapshot = env.DB.prepare("DELETE FROM missions");
   await env.DB.batch([deleteSnapshot, ...statements]);
   await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind(String(body.trigger || "ingest").slice(0,80), body.missions.length, now).run();
-  return json({ accepted: body.missions.length, collectedAt: now });
+
+  const alertsSummary = { evaluated: 0, sent: 0, skippedReason: null };
+  try {
+    const channels = getAlertChannelStatus(env);
+    if (settings.alertsEnabled === false) {
+      alertsSummary.skippedReason = "disabled";
+    } else if (!channels.telegram && !channels.webhook) {
+      alertsSummary.skippedReason = "no-channel";
+    } else {
+      await ensureAlertsSchema(env);
+      const { results: sentRows = [] } = await env.DB.prepare(
+        "SELECT task_id FROM mission_alerts WHERE status = 'sent'"
+      ).all();
+      const alreadyNotifiedIds = new Set(sentRows.map((r) => r.task_id).filter(Boolean));
+      const itinerary = await buildItineraryPayload(env);
+      const memCache = new Map();
+      const routeLegFn = (from, to) => getRouteLeg(from, to, { env, costSettings: settings, memCache });
+      const candidates = await selectQualifyingMissionAlerts(scoredMissions, itinerary, settings, {
+        existingTaskIds,
+        alreadyNotifiedIds,
+        resolveCoords: (cp) => cloudCoordinates(cp, postcodeCache),
+        routeLegFn
+      });
+      alertsSummary.evaluated = candidates.length;
+      for (const item of candidates) {
+        const dispatchRes = await dispatchAlertNotification(item, env);
+        const status = dispatchRes.sent ? "sent" : "failed";
+        const errMsg = dispatchRes.errors && dispatchRes.errors.length
+          ? dispatchRes.errors.join(" | ").slice(0, 240)
+          : null;
+        await env.DB.prepare(
+          "INSERT INTO mission_alerts (task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(task_id) DO UPDATE SET title=excluded.title, postcode=excluded.postcode, verdict=excluded.verdict, " +
+          "marginal_hourly_eur=excluded.marginal_hourly_eur, net_eur=excluded.net_eur, delta_distance_km=excluded.delta_distance_km, " +
+          "channel=excluded.channel, status=excluded.status, error_message=excluded.error_message, created_at=excluded.created_at"
+        ).bind(
+          item.mission.taskId,
+          String(item.mission.title || "Mission").slice(0, 160),
+          String(item.mission.postcode || "").slice(0, 10),
+          String(item.evaluation.verdict || ""),
+          item.evaluation.marginalHourlyEUR ?? null,
+          item.evaluation.marginalNetEUR ?? null,
+          item.evaluation.deltaDistanceKm ?? null,
+          dispatchRes.channel || "none",
+          status,
+          errMsg,
+          now
+        ).run();
+        if (dispatchRes.sent) alertsSummary.sent += 1;
+      }
+    }
+  } catch (alertErr) {
+    console.warn("[Alerts] Failed during ingest:", (alertErr && alertErr.message) || alertErr);
+  }
+
+  return json({ accepted: body.missions.length, collectedAt: now, alerts: alertsSummary });
 }
 function isAuthorized(request, env) {
   const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
@@ -558,14 +635,64 @@ export default {
     if (url.pathname === "/api/itinerary" || url.pathname.startsWith("/api/itinerary/")) {
       return handleItineraryRequest(request, env, url);
     }
-    if (url.pathname === "/api/settings" && request.method === "GET") return json({ settings: await getSettings(env) });
+    if (url.pathname === "/api/settings" && request.method === "GET") {
+      return json({ settings: await getSettings(env), channelsConfigured: getAlertChannelStatus(env) });
+    }
     if (url.pathname === "/api/settings" && request.method === "POST") {
       let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
       let settings; try { settings = validateSettings(input); } catch (error) { return json({ error: error.message }, 400); }
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
       const now = new Date().toISOString();
       await env.DB.prepare("INSERT INTO mission_radar_settings (id, payload, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at").bind(JSON.stringify(settings), now).run();
-      return json({ settings, updatedAt: now });
+      return json({ settings, channelsConfigured: getAlertChannelStatus(env), updatedAt: now });
+    }
+    if (url.pathname === "/api/alerts/test" && request.method === "POST") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      const channels = getAlertChannelStatus(env);
+      if (!channels.telegram && !channels.webhook) {
+        return json({ error: "Aucun canal configuré côté Worker (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID ou ALERT_WEBHOOK_URL)." }, 400);
+      }
+      const res = await dispatchAlertNotification({
+        isTest: true,
+        mission: {
+          taskId: "test-alert",
+          title: "Test Alerte Mission Radar",
+          postcode: "17420",
+          city: "Saint-Palais-sur-Mer",
+          latitude: 45.65386,
+          longitude: -1.0856,
+          scheduledAt: new Date().toISOString(),
+          durationHours: 2,
+          amountEUR: 95,
+          url: "https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board"
+        },
+        evaluation: {
+          verdict: "Compatible avec l'itinéraire",
+          compatible: true,
+          date: new Date().toISOString().slice(0, 10),
+          startTime: "14:00",
+          durationMinutes: 120,
+          amountEUR: 95,
+          marginalNetEUR: 82.4,
+          marginalHourlyEUR: 34.8,
+          deltaDistanceKm: 18.5,
+          deltaTravelMinutes: 22,
+          prevStep: { title: "Dompierre-sur-Mer" },
+          reason: "Test de notification mobile envoyé depuis Mission Radar.",
+          latitude: 45.65386,
+          longitude: -1.0856
+        }
+      }, env);
+      return json({ ok: res.sent, channel: res.channel, results: res.results, errors: res.errors }, res.sent ? 200 : 502);
+    }
+    if (url.pathname === "/api/alerts/history" && request.method === "GET") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      await ensureAlertsSchema(env);
+      const { results = [] } = await env.DB.prepare(
+        "SELECT task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at " +
+        "FROM mission_alerts ORDER BY created_at DESC LIMIT 30"
+      ).all();
+      return json({ alerts: results, channelsConfigured: getAlertChannelStatus(env) });
     }
     if (url.pathname === "/api/recalculate" && request.method === "POST") {
       const settings = await getSettings(env), cache = new Map();

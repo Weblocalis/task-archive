@@ -273,6 +273,12 @@ import {
   getRouteLeg,
   ensureItinerarySchema
 } from "../cloud/itinerary.js";
+import {
+  getAlertChannelStatus,
+  formatTelegramAlertMessage,
+  dispatchAlertNotification,
+  selectQualifyingMissionAlerts
+} from "../cloud/alerts.js";
 import { DASHBOARD } from "../cloud/dashboard.js";
 
 const DOMPIERRE = { address: "1 rue des Alouettes", postcode: "17139", city: "Dompierre-sur-Mer", latitude: 46.18681, longitude: -1.0588 };
@@ -1075,6 +1081,264 @@ test("gps map: dashboard ships valid JS, no straight-line fallback, retry button
   // Must not persist INGEST_TOKEN in browser storage
   assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
 });
+
+test("alerts: selectQualifyingMissionAlerts filters by nomadic itinerary score + alertMinHourlyEUR and skips seen/excluded", async () => {
+  const itinerary = await computeItinerary([
+    { id: "a1", title: "Dompierre", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, amountEUR: 75, status: "acceptée" },
+    { id: "a2", title: "Saint-Palais", ...SAINT_PALAIS, date: "2026-12-30", startTime: "16:00", durationMinutes: 60, amountEUR: 90, status: "acceptée" }
+  ], DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, makeMockRouter());
+
+  const scoredMissions = [
+    // 1. Existing mission -> skipped
+    { taskId: "seen-1", title: "Déjà connue", ...ROCHEFORT, scheduledAt: "2026-12-30T12:00:00", durationHours: 2, amountEUR: 120 },
+    // 2. Already notified -> skipped
+    { taskId: "notif-1", title: "Déjà notifiée", ...ROCHEFORT, scheduledAt: "2026-12-30T12:00:00", durationHours: 2, amountEUR: 120 },
+    // 3. Too low marginal hourly rate (< 25 €/h) -> skipped
+    { taskId: "low-1", title: "Faible taux", ...ROCHEFORT, scheduledAt: "2026-12-30T12:00:00", durationHours: 3, amountEUR: 45 },
+    // 4. Overlapping schedule -> incompatible -> skipped
+    { taskId: "bad-time", title: "Chevauchement", ...ROCHEFORT, scheduledAt: "2026-12-30T09:15:00", durationHours: 1, amountEUR: 100 },
+    // 5. Unauthorized department -> skipped
+    { taskId: "bad-dept", title: "Hors dépt", ...ROCHEFORT, scheduledAt: "2026-12-30T12:00:00", durationHours: 2, amountEUR: 120, rankLabel: "Département non autorisé" },
+    // 6. Qualifying high-value detour -> kept!
+    { taskId: "good-1", title: "Montage PAX Rochefort", ...ROCHEFORT, scheduledAt: "2026-12-30T12:00:00", durationHours: 2, amountEUR: 110, url: "https://portal.example/task?taskid=good-1" }
+  ];
+
+  const selected = await selectQualifyingMissionAlerts(scoredMissions, itinerary, {
+    ...baseCloudSettings,
+    alertsEnabled: true,
+    alertMinHourlyEUR: 25,
+    alertIncludeRisk: false
+  }, {
+    existingTaskIds: new Set(["seen-1"]),
+    alreadyNotifiedIds: new Set(["notif-1"]),
+    routeLegFn: makeMockRouter()
+  });
+
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].mission.taskId, "good-1");
+  assert.ok(selected[0].evaluation.marginalHourlyEUR >= 25);
+
+  const disabled = await selectQualifyingMissionAlerts(scoredMissions, itinerary, {
+    ...baseCloudSettings,
+    alertsEnabled: false,
+    alertMinHourlyEUR: 25
+  }, { routeLegFn: makeMockRouter() });
+  assert.equal(disabled.length, 0);
+});
+
+test("alerts: dispatchAlertNotification formats Telegram HTML and sends Webhook with secret and Google Maps/Waze links", async () => {
+  const status = getAlertChannelStatus({
+    TELEGRAM_BOT_TOKEN: "123:abc",
+    TELEGRAM_CHAT_ID: "999",
+    ALERT_WEBHOOK_URL: "https://hook.example.test/notify"
+  });
+  assert.deepEqual(status, { telegram: true, webhook: true });
+
+  const alertItem = {
+    mission: {
+      taskId: "t-42",
+      title: "Montage & fixation <PAX>",
+      postcode: "17300",
+      city: "Rochefort",
+      latitude: ROCHEFORT.latitude,
+      longitude: ROCHEFORT.longitude,
+      scheduledAt: "2026-12-30T12:00:00",
+      durationHours: 2,
+      amountEUR: 110,
+      url: "https://portal.example/task?taskid=42"
+    },
+    evaluation: {
+      verdict: "Rentabilité améliorée par regroupement",
+      compatible: true,
+      date: "2026-12-30",
+      startTime: "12:00",
+      durationMinutes: 120,
+      amountEUR: 110,
+      marginalNetEUR: 92.5,
+      marginalHourlyEUR: 38.4,
+      deltaDistanceKm: 12.4,
+      prevStep: { title: "Dompierre" },
+      reason: "Regroupement cohérent sur l'axe.",
+      latitude: ROCHEFORT.latitude,
+      longitude: ROCHEFORT.longitude
+    }
+  };
+
+  const tgText = formatTelegramAlertMessage(alertItem);
+  assert.ok(tgText.includes("&lt;PAX&gt;"), "escapes HTML in title");
+  assert.ok(tgText.includes("https://www.google.com/maps/dir/?api=1&amp;destination="));
+  assert.ok(tgText.includes("https://waze.com/ul?ll="));
+
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), headers: init.headers || {}, body: JSON.parse(init.body) });
+    if (String(url).includes("api.telegram.org")) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  try {
+    const res = await dispatchAlertNotification(alertItem, {
+      TELEGRAM_BOT_TOKEN: "tg-token",
+      TELEGRAM_CHAT_ID: "chat-1",
+      ALERT_WEBHOOK_URL: "https://hook.example.test/radar",
+      ALERT_WEBHOOK_SECRET: "wh-secret"
+    });
+    assert.equal(res.sent, true);
+    assert.equal(res.channel, "telegram+webhook");
+    assert.equal(calls.length, 2);
+
+    const tgCall = calls.find((c) => c.url.includes("api.telegram.org/bottg-token/sendMessage"));
+    assert.ok(tgCall);
+    assert.equal(tgCall.body.chat_id, "chat-1");
+    assert.equal(tgCall.body.parse_mode, "HTML");
+
+    const whCall = calls.find((c) => c.url.includes("hook.example.test/radar"));
+    assert.ok(whCall);
+    assert.equal(whCall.headers["x-missionradar-secret"], "wh-secret");
+    assert.ok(whCall.body.mission.mapsUrl.includes("google.com/maps/dir/"));
+    assert.ok(whCall.body.mission.wazeUrl.includes("waze.com/ul?ll="));
+    assert.equal(whCall.body.itineraryScore.marginalHourlyEUR, 38.4);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("alerts worker: /api/settings hides secrets, /api/alerts/* require auth, and /api/ingest alerts only once per new mission", async () => {
+  const env = {
+    ...makeInMemoryEnv("ingest-tok"),
+    TELEGRAM_BOT_TOKEN: "super-secret-tg-bot",
+    TELEGRAM_CHAT_ID: "555111",
+    ALERT_WEBHOOK_URL: ""
+  };
+  const auth = { authorization: "Bearer ingest-tok", "content-type": "application/json" };
+
+  // 1. /api/settings reports channel booleans but never secret values
+  const sRes = await worker.fetch(new Request("https://local/api/settings"), env);
+  assert.equal(sRes.status, 200);
+  const sText = await sRes.text();
+  assert.ok(!sText.includes("super-secret-tg-bot"));
+  assert.ok(!sText.includes("555111"));
+  const sJson = JSON.parse(sText);
+  assert.deepEqual(sJson.channelsConfigured, { telegram: true, webhook: false });
+  assert.equal(sJson.settings.alertsEnabled, true);
+  assert.equal(sJson.settings.alertMinHourlyEUR, 25);
+
+  // 2. /api/alerts/test and /api/alerts/history enforce Bearer auth
+  assert.equal((await worker.fetch(new Request("https://local/api/alerts/test", { method: "POST" }), env)).status, 401);
+  assert.equal((await worker.fetch(new Request("https://local/api/alerts/history"), env)).status, 401);
+
+  let telegramSentCount = 0;
+  let telegramFailMode = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("api-adresse.data.gouv.fr")) {
+      if (s.includes("17139")) {
+        return new Response(JSON.stringify({ features: [{ geometry: { coordinates: [DOMPIERRE.longitude, DOMPIERRE.latitude] }, properties: { score: 0.9 } }] }), { status: 200 });
+      }
+      if (s.includes("17300")) {
+        return new Response(JSON.stringify({ features: [{ geometry: { coordinates: [ROCHEFORT.longitude, ROCHEFORT.latitude] }, properties: { score: 0.9 } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ features: [{ geometry: { coordinates: [ORLEANS.longitude, ORLEANS.latitude] }, properties: { score: 0.9 } }] }), { status: 200 });
+    }
+    if (s.includes("router.project-osrm.org")) {
+      return new Response(JSON.stringify({
+        code: "Ok",
+        routes: [{ distance: 35000, duration: 2100, geometry: { type: "LineString", coordinates: [[DOMPIERRE.longitude, DOMPIERRE.latitude], [ROCHEFORT.longitude, ROCHEFORT.latitude]] } }]
+      }), { status: 200 });
+    }
+    if (s.includes("api.telegram.org")) {
+      if (telegramFailMode) return new Response("Telegram Down", { status: 500 });
+      telegramSentCount += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    throw new Error("unexpected fetch " + s);
+  };
+
+  try {
+    // Seed an accepted intervention at Dompierre
+    await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ title: "Client A", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" })
+    }), env);
+
+    // 3. Test endpoint sends alert
+    const testRes = await worker.fetch(new Request("https://local/api/alerts/test", { method: "POST", headers: auth }), env);
+    assert.equal(testRes.status, 200);
+    assert.equal(telegramSentCount, 1);
+
+    // 4. First ingest with 1 qualifying new mission triggers 1 alert
+    const mPayload = {
+      trigger: "scheduled 09:00",
+      snapshot: true,
+      missions: [
+        { taskId: "m-new-good", title: "Montage cuisine Rochefort", postcode: "17300", scheduledAt: "2026-12-30T13:00:00", durationHours: 2, amountEUR: 130, url: "https://portal.example/task?taskid=m-new-good" }
+      ]
+    };
+    const ing1 = await worker.fetch(new Request("https://local/api/ingest", { method: "POST", headers: auth, body: JSON.stringify(mPayload) }), env);
+    assert.equal(ing1.status, 200);
+    const j1 = await ing1.json();
+    assert.equal(j1.alerts.sent, 1);
+    assert.equal(telegramSentCount, 2);
+
+    // 5. Re-ingesting the same mission MUST NOT send duplicate alerts
+    const ing2 = await worker.fetch(new Request("https://local/api/ingest", { method: "POST", headers: auth, body: JSON.stringify(mPayload) }), env);
+    assert.equal(ing2.status, 200);
+    const j2 = await ing2.json();
+    assert.equal(j2.alerts.sent, 0);
+    assert.equal(telegramSentCount, 2);
+
+    // 6. History shows the logged alert
+    const hRes = await worker.fetch(new Request("https://local/api/alerts/history", { headers: auth }), env);
+    assert.equal(hRes.status, 200);
+    const hJson = await hRes.json();
+    assert.equal(hJson.alerts.length, 1);
+    assert.equal(hJson.alerts[0].task_id, "m-new-good");
+    assert.equal(hJson.alerts[0].status, "sent");
+
+    // 7. Telegram error during ingest MUST NOT fail the ingest endpoint
+    telegramFailMode = true;
+    const ing3 = await worker.fetch(new Request("https://local/api/ingest", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        trigger: "manual",
+        snapshot: true,
+        missions: [
+          ...mPayload.missions,
+          { taskId: "m-new-2", title: "Autre montage Rochefort", postcode: "17300", scheduledAt: "2026-12-30T16:30:00", durationHours: 2, amountEUR: 120 }
+        ]
+      })
+    }), env);
+    assert.equal(ing3.status, 200);
+    const j3 = await ing3.json();
+    assert.equal(j3.accepted, 2);
+    assert.equal(j3.alerts.sent, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("navigation & alerts dashboard: includes Google Maps + Waze buttons, alert controls, valid JS, and zero window.open", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+  assert.ok(!/\bwindow\.open\s*\(/.test(DASHBOARD), "must never call window.open");
+  assert.ok(m[1].includes("function buildStepNavUrls"));
+  assert.ok(m[1].includes("function renderStepNavButtonsHtml"));
+  assert.ok(m[1].includes("https://www.google.com/maps/dir/?api=1&destination="));
+  assert.ok(m[1].includes("https://waze.com/ul?ll="));
+  assert.ok(DASHBOARD.includes('id="cfg-alertsEnabled"'));
+  assert.ok(DASHBOARD.includes('id="cfg-alertMinHourlyEUR"'));
+  assert.ok(DASHBOARD.includes('id="cfg-alertIncludeRisk"'));
+  assert.ok(DASHBOARD.includes('id="testAlertBtn"'));
+  assert.ok(DASHBOARD.includes('id="loadAlertsHistoryBtn"'));
+});
+
 
 
 
