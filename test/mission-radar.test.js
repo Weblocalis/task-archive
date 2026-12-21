@@ -267,8 +267,13 @@ import {
   evaluateCandidateInsertion,
   DEFAULT_ITINERARY_SETTINGS,
   normalizeFrenchAddressQuery,
-  isUnambiguousGeocode
+  isUnambiguousGeocode,
+  normalizeRouteGeometry,
+  fetchOsrmRoute,
+  getRouteLeg,
+  ensureItinerarySchema
 } from "../cloud/itinerary.js";
+import { DASHBOARD } from "../cloud/dashboard.js";
 
 const DOMPIERRE = { address: "1 rue des Alouettes", postcode: "17139", city: "Dompierre-sur-Mer", latitude: 46.18681, longitude: -1.0588 };
 const SAINT_PALAIS = { address: "7 avenue Edith Piaf", postcode: "17420", city: "Saint-Palais-sur-Mer", latitude: 45.65386, longitude: -1.0856 };
@@ -721,6 +726,172 @@ test("simplified form API: saves Valérie with pasted full address, handles acce
     globalThis.fetch = origFetch;
   }
 });
+
+test("gps map: normalizeRouteGeometry validates LineString, rounds to 5 decimals, and rejects invalid input", () => {
+  assert.equal(normalizeRouteGeometry(null), null);
+  assert.equal(normalizeRouteGeometry({ type: "Point", coordinates: [1, 2] }), null);
+  assert.equal(normalizeRouteGeometry({ type: "LineString", coordinates: [[1, 2]] }), null);
+  assert.equal(normalizeRouteGeometry({ type: "LineString", coordinates: [[999, 45], [1, 45]] }), null);
+  const clean = normalizeRouteGeometry({
+    type: "LineString",
+    coordinates: [
+      [-1.0588041, 46.1868061],
+      [-1.0588042, 46.1868062], // duplicate after 5-decimal rounding
+      [-1.0123456, 46.0123456],
+      [-1.0856041, 45.6538581]
+    ]
+  });
+  assert.equal(clean.type, "LineString");
+  assert.equal(clean.coordinates.length, 3);
+  assert.deepEqual(clean.coordinates[0], [-1.0588, 46.18681]);
+  assert.deepEqual(clean.coordinates[1], [-1.01235, 46.01235]);
+});
+
+test("gps map: fetchOsrmRoute requests full GeoJSON road geometry and returns non-straight-line coordinates", async () => {
+  const origFetch = globalThis.fetch;
+  let capturedUrl = "";
+  const roadCoords = [
+    [-1.0588, 46.18681],
+    [-1.0311, 46.0902],
+    [-0.9616, 45.9367],
+    [-1.0225, 45.7812],
+    [-1.0856, 45.65386]
+  ];
+  globalThis.fetch = async (url) => {
+    capturedUrl = String(url);
+    return new Response(JSON.stringify({
+      routes: [{ distance: 81420, duration: 4620, geometry: { type: "LineString", coordinates: roadCoords } }]
+    }), { status: 200 });
+  };
+  try {
+    const leg = await fetchOsrmRoute(DOMPIERRE, SAINT_PALAIS);
+    assert.ok(capturedUrl.includes("overview=full"), "must request overview=full");
+    assert.ok(capturedUrl.includes("geometries=geojson"), "must request geometries=geojson");
+    assert.equal(leg.distanceKm, 81.4);
+    assert.equal(leg.durationMinutes, 77);
+    assert.equal(leg.estimated, false);
+    assert.equal(leg.routingError, false);
+    assert.equal(leg.warning, null);
+    assert.equal(leg.geometry.type, "LineString");
+    assert.equal(leg.geometry.coordinates.length, 5);
+    assert.deepEqual(leg.geometry.coordinates[2], [-0.9616, 45.9367]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("gps map: getRouteLeg caches geometry_json, upgrades legacy geometry-less rows, and handles idempotent schema", async () => {
+  const env = makeInMemoryEnv("gps-tok");
+  // Simulate pre-GPS route_cache without geometry_json column
+  await env.DB.exec("DROP TABLE route_cache");
+  await env.DB.exec(
+    "CREATE TABLE route_cache (cache_key TEXT PRIMARY KEY, provider TEXT NOT NULL, distance_km REAL NOT NULL, duration_minutes REAL NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL)"
+  );
+  const legacyKey = `osrm:${DOMPIERRE.latitude.toFixed(4)},${DOMPIERRE.longitude.toFixed(4)}->${SAINT_PALAIS.latitude.toFixed(4)},${SAINT_PALAIS.longitude.toFixed(4)}`;
+  await env.DB.prepare(
+    "INSERT INTO route_cache (cache_key, provider, distance_km, duration_minutes, source, created_at) VALUES (?, 'osrm', 81.4, 77, 'live', ?)"
+  ).bind(legacyKey, new Date().toISOString()).run();
+
+  // Calling ensureItinerarySchema twice must be idempotent
+  await ensureItinerarySchema(env);
+  await ensureItinerarySchema(env);
+
+  let osrmCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    osrmCalls += 1;
+    return new Response(JSON.stringify({
+      routes: [{
+        distance: 81400,
+        duration: 4620,
+        geometry: { type: "LineString", coordinates: [[-1.0588, 46.18681], [-0.9616, 45.9367], [-1.0856, 45.65386]] }
+      }]
+    }), { status: 200 });
+  };
+  try {
+    // 1st call upgrades legacy row lacking geometry_json -> 1 OSRM call
+    const first = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
+    assert.equal(osrmCalls, 1);
+    assert.equal(first.geometry.coordinates.length, 3);
+    assert.equal(first.distanceKm, 81.4);
+
+    // 2nd call without memCache hits D1 route_cache with geometry -> 0 extra OSRM calls
+    const second = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env });
+    assert.equal(osrmCalls, 1);
+    assert.equal(second.source, "cache");
+    assert.equal(second.geometry.coordinates.length, 3);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("gps map: OSRM failure returns null geometry, routingError=true, and explicit warning (no fake line)", async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("Service Unavailable", { status: 503 });
+  try {
+    const leg = await getRouteLeg(DOMPIERRE, SAINT_PALAIS, { env: {}, costSettings: baseCloudSettings });
+    assert.equal(leg.estimated, true);
+    assert.equal(leg.routingError, true);
+    assert.equal(leg.geometry, null);
+    assert.ok(leg.warning && leg.warning.includes("OSRM indisponible"));
+    assert.ok(Number.isFinite(leg.distanceKm) && leg.distanceKm > 0);
+    assert.ok(Number.isFinite(leg.durationMinutes) && leg.durationMinutes > 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("gps map: computeItinerary preserves chronological legs with geometry and never returns home", async () => {
+  const mockGeom = { type: "LineString", coordinates: [[-1.0588, 46.18681], [-0.9616, 45.9367], [-1.0856, 45.65386]] };
+  const router = makeMockRouter(() => ({
+    distanceKm: 81.4,
+    durationMinutes: 77,
+    provider: "osrm",
+    source: "live",
+    estimated: false,
+    routingError: false,
+    geometry: mockGeom,
+    warning: null
+  }));
+  const res = await computeItinerary([
+    { id: "s2", title: "Valérie", ...SAINT_PALAIS, date: "2026-12-31", startTime: "09:00", durationMinutes: 90, status: "acceptée" },
+    { id: "s1", title: "Marc", ...DOMPIERRE, date: "2026-12-30", startTime: "10:00", durationMinutes: 90, status: "acceptée" }
+  ], DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, router);
+
+  assert.equal(res.steps[0].id, "s1");
+  assert.equal(res.steps[1].id, "s2");
+  assert.equal(res.legs.length, 1);
+  assert.equal(res.legs[0].fromInterventionId, "s1");
+  assert.equal(res.legs[0].toInterventionId, "s2");
+  assert.equal(res.legs[0].geometry.coordinates.length, 3);
+  assert.equal(res.legs[0].distanceKm, 81.4);
+  assert.equal(res.legs[0].durationMinutes, 77);
+  assert.equal(res.legs[0].routingError, false);
+});
+
+test("gps map: dashboard ships valid JS, no straight-line fallback, mobile summary panel, and no token leak", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m, "inline script must exist");
+  // Must parse cleanly in JS engine
+  assert.doesNotThrow(() => new Function(m[1]));
+  // Must NOT draw straight line fallback using fromLatitude/toLatitude
+  assert.ok(!m[1].includes("L.polyline([[leg.fromLatitude"), "must not draw straight line fallback");
+  // Must contain real GeoJSON [lon,lat]->[lat,lon] conversion and GPS helpers
+  assert.ok(m[1].includes("function geoJsonToLatLngs"));
+  assert.ok(m[1].includes("function formatGpsKm"));
+  assert.ok(m[1].includes("function formatGpsDuration"));
+  assert.ok(m[1].includes("window.itinFocusMapStep"));
+  assert.ok(m[1].includes("window.itinFocusMapLeg"));
+  // Must include chronological summary panel, zoom/fit button, and honest disclaimer
+  assert.ok(DASHBOARD.includes('id="itinMapSummaryList"'));
+  assert.ok(DASHBOARD.includes('id="itinMapFitBtn"'));
+  assert.ok(DASHBOARD.includes("Tout voir"));
+  assert.ok(DASHBOARD.includes("overflow-wrap: anywhere"));
+  assert.ok(DASHBOARD.includes("n’est pas un guidage vocal GPS en temps réel"));
+  // Must not persist INGEST_TOKEN in browser storage
+  assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
+});
+
 
 
 
