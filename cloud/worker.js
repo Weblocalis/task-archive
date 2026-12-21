@@ -1,4 +1,15 @@
 import DASHBOARD from "./dashboard.js";
+import {
+  DEFAULT_ITINERARY_SETTINGS,
+  ensureItinerarySchema,
+  validateItinerarySettings,
+  validateInterventionInput,
+  rowToIntervention,
+  geocodeAddressCandidates,
+  getRouteLeg,
+  computeItinerary,
+  evaluateCandidateInsertion
+} from "./itinerary.js";
 
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
@@ -207,9 +218,324 @@ async function ingest(request, env) {
   await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind(String(body.trigger || "ingest").slice(0,80), body.missions.length, now).run();
   return json({ accepted: body.missions.length, collectedAt: now });
 }
+function isAuthorized(request, env) {
+  const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  const expected = String(env.INGEST_TOKEN || "").trim();
+  if (!expected || !token) return false;
+  const maxLen = Math.max(token.length, expected.length);
+  let diff = token.length ^ expected.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (token.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function generateId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "intv-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+async function getItinerarySettings(env) {
+  await ensureItinerarySchema(env);
+  const row = await env.DB.prepare(
+    "SELECT start_address, start_postcode, start_city, start_latitude, start_longitude, safety_margin_minutes FROM itinerary_settings WHERE id = 1"
+  ).first();
+  if (!row) return { ...DEFAULT_ITINERARY_SETTINGS };
+  return {
+    startAddress: row.start_address || "",
+    startPostcode: row.start_postcode || "",
+    startCity: row.start_city || "",
+    startLatitude: row.start_latitude !== null && row.start_latitude !== undefined ? Number(row.start_latitude) : null,
+    startLongitude: row.start_longitude !== null && row.start_longitude !== undefined ? Number(row.start_longitude) : null,
+    safetyMarginMinutes: row.safety_margin_minutes !== null && row.safety_margin_minutes !== undefined ? Number(row.safety_margin_minutes) : 20
+  };
+}
+
+async function listInterventions(env) {
+  await ensureItinerarySchema(env);
+  const { results = [] } = await env.DB.prepare(
+    "SELECT * FROM planned_interventions ORDER BY intervention_date ASC, start_time ASC, id ASC LIMIT 500"
+  ).all();
+  return results.map(rowToIntervention).filter(Boolean);
+}
+
+async function buildItineraryPayload(env, { forceRefresh = false } = {}) {
+  const [interventions, itinerarySettings, costSettings] = await Promise.all([
+    listInterventions(env),
+    getItinerarySettings(env),
+    getSettings(env)
+  ]);
+  const memCache = new Map();
+  const routeLegFn = (from, to) => getRouteLeg(from, to, { env, costSettings, memCache, forceRefresh });
+  return computeItinerary(interventions, itinerarySettings, costSettings, routeLegFn);
+}
+
+async function tryAutoGeocode(address, postcode, city) {
+  const parts = [address, postcode, city].map((v) => String(v || "").trim()).filter(Boolean);
+  if (!parts.length) return null;
+  try {
+    const candidates = await geocodeAddressCandidates(parts.join(" "), postcode, 1);
+    return candidates[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleItineraryRequest(request, env, url) {
+  if (!isAuthorized(request, env)) {
+    return json({ error: "Unauthorized" }, 401);
+  }
+  await ensureItinerarySchema(env);
+  const path = url.pathname;
+  const method = request.method;
+
+  if (path === "/api/itinerary" && method === "GET") {
+    return json(await buildItineraryPayload(env));
+  }
+
+  if (path === "/api/itinerary/settings" && method === "POST") {
+    let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+    let validated; try { validated = validateItinerarySettings(input); } catch (err) { return json({ error: err.message }, 400); }
+    if (validated.startLatitude === null && validated.startLongitude === null && (validated.startAddress || validated.startPostcode || validated.startCity)) {
+      const geo = await tryAutoGeocode(validated.startAddress, validated.startPostcode, validated.startCity);
+      if (geo) {
+        validated.startLatitude = geo.latitude;
+        validated.startLongitude = geo.longitude;
+        if (!validated.startCity && geo.city) validated.startCity = geo.city;
+        if (!validated.startPostcode && geo.postcode) validated.startPostcode = geo.postcode;
+      }
+    }
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      "INSERT INTO itinerary_settings (id, start_address, start_postcode, start_city, start_latitude, start_longitude, safety_margin_minutes, updated_at) " +
+        "VALUES (1, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET start_address=excluded.start_address, start_postcode=excluded.start_postcode, start_city=excluded.start_city, " +
+        "start_latitude=excluded.start_latitude, start_longitude=excluded.start_longitude, safety_margin_minutes=excluded.safety_margin_minutes, updated_at=excluded.updated_at"
+    ).bind(
+      validated.startAddress,
+      validated.startPostcode,
+      validated.startCity,
+      validated.startLatitude,
+      validated.startLongitude,
+      validated.safetyMarginMinutes,
+      now
+    ).run();
+    const itinerary = await buildItineraryPayload(env);
+    return json({ settings: itinerary.settings, itinerary, updatedAt: now });
+  }
+
+  if (path === "/api/itinerary/geocode" && method === "POST") {
+    let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+    const query = String(input.query || "").trim();
+    const postcode = String(input.postcode || "").trim();
+    if (query.length < 3) return json({ error: "Adresse trop courte (3 caractères minimum)." }, 400);
+    try {
+      const candidates = await geocodeAddressCandidates(query, postcode, 5);
+      return json({ candidates });
+    } catch (err) {
+      return json({ error: "Service de géocodage indisponible : " + (err.message || "erreur réseau") }, 502);
+    }
+  }
+
+  if (path === "/api/itinerary/interventions" && method === "POST") {
+    let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+    let v; try { v = validateInterventionInput(input); } catch (err) { return json({ error: err.message }, 400); }
+    if (v.latitude === null && v.longitude === null && (v.address || v.postcode || v.city)) {
+      const geo = await tryAutoGeocode(v.address, v.postcode, v.city);
+      if (geo) {
+        v.latitude = geo.latitude;
+        v.longitude = geo.longitude;
+        if (!v.city && geo.city) v.city = geo.city;
+        if (!v.postcode && geo.postcode) v.postcode = geo.postcode;
+        if (!v.geocodeVerified && geo.score >= 0.7) v.geocodeVerified = 1;
+      }
+    }
+    if (v.originLatitude === null && v.originLongitude === null && (v.originAddress || v.originPostcode || v.originCity)) {
+      const oGeo = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
+      if (oGeo) {
+        v.originLatitude = oGeo.latitude;
+        v.originLongitude = oGeo.longitude;
+        if (!v.originCity && oGeo.city) v.originCity = oGeo.city;
+        if (!v.originPostcode && oGeo.postcode) v.originPostcode = oGeo.postcode;
+      }
+    }
+    const id = generateId();
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      "INSERT INTO planned_interventions (" +
+        "id, task_ref, title, address, postcode, city, latitude, longitude, geocode_verified, " +
+        "intervention_date, start_time, duration_minutes, amount_eur, notes, status, " +
+        "origin_address, origin_postcode, origin_city, origin_latitude, origin_longitude, created_at, updated_at" +
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      id, v.taskRef, v.title, v.address, v.postcode, v.city, v.latitude, v.longitude, v.geocodeVerified,
+      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.notes, v.status,
+      v.originAddress, v.originPostcode, v.originCity, v.originLatitude, v.originLongitude, now, now
+    ).run();
+    const saved = rowToIntervention(await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first());
+    const itinerary = await buildItineraryPayload(env);
+    return json({ id, intervention: saved, itinerary }, 201);
+  }
+
+  const itemMatch = path.match(/^\/api\/itinerary\/interventions\/([A-Za-z0-9_-]{1,80})$/);
+  if (itemMatch && method === "PUT") {
+    const id = itemMatch[1];
+    const existingRow = await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first();
+    if (!existingRow) return json({ error: "Intervention introuvable." }, 404);
+    const existing = rowToIntervention(existingRow);
+
+    let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+    const merged = { ...existing, ...input };
+    const addressChanged =
+      (input.address !== undefined && String(input.address || "").trim() !== existing.address) ||
+      (input.postcode !== undefined && String(input.postcode || "").trim() !== existing.postcode) ||
+      (input.city !== undefined && String(input.city || "").trim() !== existing.city);
+    if (addressChanged && input.latitude === undefined && input.longitude === undefined) {
+      merged.latitude = null;
+      merged.longitude = null;
+      merged.geocodeVerified = false;
+    }
+
+    const originChanged =
+      (input.originAddress !== undefined && String(input.originAddress || "").trim() !== existing.originAddress) ||
+      (input.originPostcode !== undefined && String(input.originPostcode || "").trim() !== existing.originPostcode) ||
+      (input.originCity !== undefined && String(input.originCity || "").trim() !== existing.originCity);
+    if (originChanged && input.originLatitude === undefined && input.originLongitude === undefined) {
+      merged.originLatitude = null;
+      merged.originLongitude = null;
+    }
+
+    let v; try { v = validateInterventionInput(merged); } catch (err) { return json({ error: err.message }, 400); }
+    if (v.latitude === null && v.longitude === null && (v.address || v.postcode || v.city)) {
+      const geo = await tryAutoGeocode(v.address, v.postcode, v.city);
+      if (geo) {
+        v.latitude = geo.latitude;
+        v.longitude = geo.longitude;
+        if (!v.city && geo.city) v.city = geo.city;
+        if (!v.postcode && geo.postcode) v.postcode = geo.postcode;
+        if (!v.geocodeVerified && geo.score >= 0.7) v.geocodeVerified = 1;
+      }
+    }
+    if (v.originLatitude === null && v.originLongitude === null && (v.originAddress || v.originPostcode || v.originCity)) {
+      const oGeo = await tryAutoGeocode(v.originAddress, v.originPostcode, v.originCity);
+      if (oGeo) {
+        v.originLatitude = oGeo.latitude;
+        v.originLongitude = oGeo.longitude;
+        if (!v.originCity && oGeo.city) v.originCity = oGeo.city;
+        if (!v.originPostcode && oGeo.postcode) v.originPostcode = oGeo.postcode;
+      }
+    }
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      "UPDATE planned_interventions SET " +
+        "task_ref = ?, title = ?, address = ?, postcode = ?, city = ?, latitude = ?, longitude = ?, geocode_verified = ?, " +
+        "intervention_date = ?, start_time = ?, duration_minutes = ?, amount_eur = ?, notes = ?, status = ?, " +
+        "origin_address = ?, origin_postcode = ?, origin_city = ?, origin_latitude = ?, origin_longitude = ?, updated_at = ? " +
+      "WHERE id = ?"
+    ).bind(
+      v.taskRef, v.title, v.address, v.postcode, v.city, v.latitude, v.longitude, v.geocodeVerified,
+      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.notes, v.status,
+      v.originAddress, v.originPostcode, v.originCity, v.originLatitude, v.originLongitude, now, id
+    ).run();
+    const saved = rowToIntervention(await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first());
+    const itinerary = await buildItineraryPayload(env);
+    return json({ id, intervention: saved, itinerary });
+  }
+
+  if (itemMatch && method === "DELETE") {
+    const id = itemMatch[1];
+    const existingRow = await env.DB.prepare("SELECT id FROM planned_interventions WHERE id = ?").bind(id).first();
+    if (!existingRow) return json({ error: "Intervention introuvable." }, 404);
+    await env.DB.prepare("DELETE FROM planned_interventions WHERE id = ?").bind(id).run();
+    const itinerary = await buildItineraryPayload(env);
+    return json({ deleted: true, id, itinerary });
+  }
+
+  if (path === "/api/itinerary/recalculate" && method === "POST") {
+    await env.DB.prepare("DELETE FROM route_cache").run();
+    return json(await buildItineraryPayload(env, { forceRefresh: true }));
+  }
+
+  if (path === "/api/itinerary/evaluate" && method === "POST") {
+    let input = {};
+    try {
+      const text = await request.text();
+      if (text.trim()) input = JSON.parse(text);
+    } catch {
+      return json({ error: "Invalid JSON" }, 400);
+    }
+
+    const [itinerary, costSettings] = await Promise.all([
+      buildItineraryPayload(env),
+      getSettings(env)
+    ]);
+
+    const memCache = new Map();
+    const routeLegFn = (from, to) => getRouteLeg(from, to, { env, costSettings, memCache });
+
+    let candidates;
+    if (input && input.candidate && typeof input.candidate === "object") {
+      candidates = [input.candidate];
+    } else {
+      const { results = [] } = await env.DB.prepare("SELECT payload FROM missions ORDER BY updated_at DESC LIMIT 200").all();
+      candidates = results.map((r) => JSON.parse(r.payload));
+    }
+
+    // Resolve coordinates for candidates lacking explicit lat/lon via postcode cache (preserving all out-of-radius missions)
+    const postcodeCache = new Map();
+    const enriched = await mapWithConcurrency(candidates, GEO_CONCURRENCY, async (c) => {
+      const lat = toFiniteNumber(c && c.latitude);
+      const lon = toFiniteNumber(c && c.longitude);
+      if (lat !== null && lon !== null) return c;
+      const cp = String((c && c.postcode) || "").trim();
+      if (/^\d{5}$/.test(cp)) {
+        const coords = await cloudCoordinates(cp, postcodeCache);
+        if (coords) {
+          return { ...c, latitude: coords.latitude, longitude: coords.longitude };
+        }
+      }
+      return c;
+    });
+
+    const evaluations = [];
+    for (const c of enriched) {
+      evaluations.push(await evaluateCandidateInsertion(c, itinerary, costSettings, routeLegFn));
+    }
+
+    const verdictRank = {
+      "Rentabilité améliorée par regroupement": 1,
+      "Compatible avec l'itinéraire": 2,
+      "Compatible sous réserve de déplacement": 3,
+      "Risque de retard": 4,
+      "Incompatible avec le planning": 5,
+      "Données insuffisantes": 6
+    };
+    evaluations.sort((a, b) => {
+      const ra = verdictRank[a.verdict] || 9;
+      const rb = verdictRank[b.verdict] || 9;
+      if (ra !== rb) return ra - rb;
+      return (toFiniteNumber(b.marginalHourlyEUR) ?? -1e9) - (toFiniteNumber(a.marginalHourlyEUR) ?? -1e9);
+    });
+
+    return json({
+      evaluations,
+      itinerarySummary: itinerary.summary,
+      totalEvaluated: evaluations.length
+    });
+  }
+
+  return json({ error: "Not found" }, 404);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/api/itinerary" || url.pathname.startsWith("/api/itinerary/")) {
+      return handleItineraryRequest(request, env, url);
+    }
     if (url.pathname === "/api/settings" && request.method === "GET") return json({ settings: await getSettings(env) });
     if (url.pathname === "/api/settings" && request.method === "POST") {
       let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }

@@ -12,12 +12,18 @@ if (!fs.existsSync(dbDir)) {
 const dbPath = path.join(dbDir, "mission-radar.sqlite");
 const sqliteDb = new DatabaseSync(dbPath);
 
-// Execute initial schema
+// Execute all SQL migrations in deterministic order
 try {
-  const migrationPath = path.resolve("cloud/migrations/0001_init.sql");
-  if (fs.existsSync(migrationPath)) {
-    const migration = fs.readFileSync(migrationPath, "utf8");
-    sqliteDb.exec(migration);
+  const migrationsDir = path.resolve("cloud/migrations");
+  if (fs.existsSync(migrationsDir)) {
+    const files = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    for (const file of files) {
+      const migration = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+      sqliteDb.exec(migration);
+    }
   }
   sqliteDb.exec(
     "CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)"
