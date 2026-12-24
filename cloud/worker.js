@@ -20,7 +20,7 @@ import {
   dispatchAlertNotification
 } from "./alerts.js";
 
-const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
+const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
 const GEO_TIMEOUT_MS = 4000;
