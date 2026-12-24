@@ -870,6 +870,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
   const legs = [];
   let prevEndUtcMs = null;
   let prevActiveOrCompleted = null;
+  let firstAcceptedSeen = false;
 
   let totalDistanceKm = 0;
   let totalTravelMinutes = 0;
@@ -922,8 +923,10 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
     if (!hasDuration) alerts.push({ code: "missing-duration", level: "warn", message: "Durée non renseignée : fin de mission et marge inconnues." });
     if (!hasCoords || !hasDuration) missingDataCount += 1;
 
-    // Origin priority: explicit per-leg override > previous non-cancelled mission > manual fallback starting point
-    const origin = makeOverrideOrigin(item) || makeOriginFromIntervention(prevActiveOrCompleted) || manualOrigin;
+    // For the first upcoming accepted mission, an explicitly configured current parking point takes priority over stale completed history.
+    // Following accepted missions remain chained from the preceding mission; per-leg overrides always win.
+    const previousMissionOrigin = makeOriginFromIntervention(prevActiveOrCompleted);
+    const origin = makeOverrideOrigin(item) || (!firstAcceptedSeen && manualOrigin ? manualOrigin : previousMissionOrigin || manualOrigin);
 
     let leg = null;
     let travelCostEUR = null;
@@ -1097,6 +1100,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
       planningState: hasError ? "conflict" : hasRisk ? "risk" : "ok"
     });
 
+    firstAcceptedSeen = true;
     prevActiveOrCompleted = item;
     prevEndUtcMs = endUtcMs;
   }
