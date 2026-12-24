@@ -98,7 +98,7 @@ function cloudDistanceKm(from, to) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.latitude)) * Math.cos(rad(to.latitude)) * Math.sin(dLon / 2) ** 2;
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-const SETTINGS_DEFAULTS = { postcode: "", allowedDepartments: "", maxDistanceKm: 150, fuelPriceEUR: 1.8, consumptionLPer100Km: 8, extraCostPerKmEUR: 0.15, roundTripTollsEUR: 0, averageSpeedKmH: 60, roadDistanceFactor: 1.3, minHourlyRateEUR: 20, lowHourlyRateEUR: 20, highHourlyRateEUR: 30, alertsEnabled: true, alertMinHourlyEUR: 25, alertIncludeRisk: false };
+const SETTINGS_DEFAULTS = { postcode: "", allowedDepartments: "", maxDistanceKm: 150, fuelPriceEUR: 1.8, consumptionLPer100Km: 8, urssafRatePercent: 21.2, extraCostPerKmEUR: 0.15, roundTripTollsEUR: 0, averageSpeedKmH: 60, roadDistanceFactor: 1.3, minHourlyRateEUR: 20, lowHourlyRateEUR: 20, highHourlyRateEUR: 30, alertsEnabled: true, alertMinHourlyEUR: 25, alertIncludeRisk: false };
 async function getSettings(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
   const row = await env.DB.prepare("SELECT payload FROM mission_radar_settings WHERE id = 1").first();
@@ -118,7 +118,7 @@ function parseOptionalBool(value, fallback) {
 }
 
 export function validateSettings(input) {
-  const numeric = ["maxDistanceKm","fuelPriceEUR","consumptionLPer100Km","extraCostPerKmEUR","roundTripTollsEUR","averageSpeedKmH","roadDistanceFactor","minHourlyRateEUR","lowHourlyRateEUR","highHourlyRateEUR","alertMinHourlyEUR"];
+  const numeric = ["maxDistanceKm","fuelPriceEUR","consumptionLPer100Km","urssafRatePercent","extraCostPerKmEUR","roundTripTollsEUR","averageSpeedKmH","roadDistanceFactor","minHourlyRateEUR","lowHourlyRateEUR","highHourlyRateEUR","alertMinHourlyEUR"];
   const settings = { ...SETTINGS_DEFAULTS, postcode: String(input.postcode || "").trim(), allowedDepartments: String(input.allowedDepartments || "").trim() };
   if (settings.postcode && !/^\d{5}$/.test(settings.postcode)) throw new Error("Le code postal doit contenir 5 chiffres.");
   settings.allowedDepartments = settings.allowedDepartments.split(/[;,\s]+/).filter(Boolean).map(v => v.padStart(2,"0")).join(",");
@@ -136,7 +136,7 @@ export function validateSettings(input) {
   }
   settings.alertsEnabled = parseOptionalBool(input.alertsEnabled, SETTINGS_DEFAULTS.alertsEnabled);
   settings.alertIncludeRisk = parseOptionalBool(input.alertIncludeRisk, SETTINGS_DEFAULTS.alertIncludeRisk);
-  if (settings.averageSpeedKmH < 5 || settings.roadDistanceFactor < 1 || settings.roadDistanceFactor > 3 || settings.consumptionLPer100Km > 100 || settings.highHourlyRateEUR < settings.lowHourlyRateEUR) throw new Error("Vérifie vitesse, facteur routier, consommation et seuils horaires.");
+  if (settings.urssafRatePercent > 100 || settings.averageSpeedKmH < 5 || settings.roadDistanceFactor < 1 || settings.roadDistanceFactor > 3 || settings.consumptionLPer100Km > 100 || settings.highHourlyRateEUR < settings.lowHourlyRateEUR) throw new Error("Vérifie vitesse, facteur routier, consommation et seuils horaires.");
   return settings;
 }
 
@@ -214,7 +214,8 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
   const travelHours = roundTripKm / resolvedSettings.averageSpeedKmH;
   const fuelCost = roundTripKm * resolvedSettings.consumptionLPer100Km / 100 * resolvedSettings.fuelPriceEUR;
   const travelCost = fuelCost + roundTripKm * resolvedSettings.extraCostPerKmEUR + resolvedSettings.roundTripTollsEUR;
-  const netEUR = Math.round((amount - travelCost) * 100) / 100;
+  const urssafEUR = Math.round(amount * resolvedSettings.urssafRatePercent / 100 * 100) / 100;
+  const netEUR = Math.round((amount - travelCost - urssafEUR) * 100) / 100;
   const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
   const missionDepartment = cp.slice(0, 2);
   const allowed = String(resolvedSettings.allowedDepartments || "").split(",").filter(Boolean);
@@ -235,6 +236,7 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
     roundTripKm: Math.round(roundTripKm * 10) / 10,
     estimatedTravelHours: Math.round(travelHours * 100) / 100,
     estimatedFuelCostEUR: Math.round(fuelCost * 100) / 100,
+    estimatedUrssafEUR: urssafEUR,
     estimatedTravelCostEUR: Math.round(travelCost * 100) / 100,
     netEUR,
     effectiveHourlyEUR,
