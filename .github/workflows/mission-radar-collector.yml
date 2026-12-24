@@ -114,7 +114,7 @@ jobs:
         env:
           PORTAL_EMAIL: ${{ secrets.PORTAL_EMAIL }}
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
-          INGEST_URL: ${{ vars.INGEST_URL || 'https://task-archive.compte-1.workers.dev/api/ingest' }}
+          INGEST_URL: ${{ vars.INGEST_URL || 'https://task-archive.weblocalis.workers.dev/api/ingest' }}
           PORTAL_URL: ${{ vars.PORTAL_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board' }}
           PORTAL_WELCOME_URL: ${{ vars.PORTAL_WELCOME_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome' }}
           HOME_POSTCODE: ${{ vars.HOME_POSTCODE || '45000' }}
