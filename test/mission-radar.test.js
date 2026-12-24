@@ -192,6 +192,7 @@ test("computeMissionMetrics handles zero distance accurately including tolls", (
   assert.equal(noTolls.rankLabel, "Très rentable");
 
   const withTolls = computeMissionMetrics({ taskId: "z2", amountEUR: 80, durationHours: 2, postcode: "45000" }, 0, { ...baseCloudSettings, roundTripTollsEUR: 10 });
+  assert.equal(withTolls.estimatedTollsEUR, 10);
   assert.equal(withTolls.netEUR, 53.04);
   assert.equal(withTolls.effectiveHourlyEUR, 26.52);
 });
