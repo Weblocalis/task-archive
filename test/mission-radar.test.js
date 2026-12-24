@@ -167,6 +167,7 @@ const baseCloudSettings = {
   maxDistanceKm: 150,
   fuelPriceEUR: 1.8,
   consumptionLPer100Km: 8,
+  urssafRatePercent: 21.2,
   extraCostPerKmEUR: 0.15,
   roundTripTollsEUR: 0,
   averageSpeedKmH: 60,
