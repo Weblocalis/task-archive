@@ -18,7 +18,7 @@ const ESTIMATE_CACHE_TTL_MS = 30 * 1000;
 const DEFAULT_ROUTE_TIMEOUT_MS = 8000;
 const DEFAULT_ROUTING_URL = "https://router.project-osrm.org";
 const DEFAULT_ROUTING_FALLBACK_URL = "https://routing.openstreetmap.de/routed-car";
-const DEFAULT_ROUTING_USER_AGENT = "MissionRadar/1.0 (+https://task-archive.compte-1.workers.dev)";
+const DEFAULT_ROUTING_USER_AGENT = "MissionRadar/1.0 (+https://task-archive.weblocalis.workers.dev)";
 const GEOCODE_TIMEOUT_MS = 5000;
 
 function toNum(value) {
