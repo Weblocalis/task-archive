@@ -19,7 +19,7 @@ Voir [docs/CLOUD.md](docs/CLOUD.md). Le déploiement et le collecteur connecté 
 
 ## Modèle de rentabilité
 
-Les valeurs du calcul existant sont des hypothèses: 0,35 €/km, distance routière estimée à distance à vol d'oiseau × 1,3, vitesse moyenne 60 km/h, seuil 20 €/h, rayon 100 km. Les résultats restent des approximations.
+Le calcul du revenu net déduit les cotisations URSSAF (taux configurable, 21,2 % par défaut) ainsi que les frais de déplacement. Cette estimation utilise aussi des hypothèses: 0,35 €/km en mode local, distance routière estimée à distance à vol d'oiseau × 1,3, vitesse moyenne 60 km/h, seuil 20 €/h, rayon 100 km. Les résultats restent indicatifs; le taux URSSAF réel dépend de la catégorie d’activité et des options fiscales.
 
 ## Confidentialité
 
