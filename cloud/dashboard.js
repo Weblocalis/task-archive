@@ -4689,7 +4689,6 @@ export const DASHBOARD = [
   "  if (orig) orig.open = false;",
   "  document.querySelector('#itinFormSummary').textContent = 'Ajouter une intervention acceptée';",
   "  document.querySelector('#itinSaveBtn').textContent = 'Enregistrer l’intervention';",
-  "  closeItineraryFormModal();",
   "}",
   "",
   "function fillInterventionForm(item, isEdit = true) {",
