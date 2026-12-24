@@ -363,6 +363,26 @@ test("itinerary #1: chains two successive missions across two cities (Dompierre 
   assert.equal(res.legs.length, 1);
 });
 
+test("nomadic itinerary: current parking point overrides stale completed history for first upcoming mission", async () => {
+  const settings = {
+    ...DEFAULT_ITINERARY_SETTINGS,
+    startAddress: ROCHEFORT.address,
+    startPostcode: ROCHEFORT.postcode,
+    startCity: ROCHEFORT.city,
+    startLatitude: ROCHEFORT.latitude,
+    startLongitude: ROCHEFORT.longitude
+  };
+  const interventions = [
+    { id: "done-old", title: "Mission terminée", ...DOMPIERRE, date: "2026-12-23", startTime: "09:00", durationMinutes: 120, amountEUR: 80, status: "terminée" },
+    { id: "next-a", title: "Prochaine mission", ...SAINT_PALAIS, date: "2026-12-24", startTime: "09:00", durationMinutes: 120, amountEUR: 90, status: "acceptée" },
+    { id: "next-b", title: "Mission suivante", ...DOMPIERRE, date: "2026-12-25", startTime: "10:00", durationMinutes: 120, amountEUR: 100, status: "acceptée" }
+  ];
+  const res = await computeItinerary(interventions, settings, baseCloudSettings, makeMockRouter());
+  assert.equal(res.steps.find((step) => step.id === "next-a").origin.type, "manual");
+  assert.equal(res.steps.find((step) => step.id === "next-a").origin.shortLabel, "Rochefort 17300");
+  assert.equal(res.steps.find((step) => step.id === "next-b").origin.interventionId, "next-a");
+});
+
 test("itinerary #2: chains three missions across multiple days without ever returning home", async () => {
   const settings = { ...DEFAULT_ITINERARY_SETTINGS, startAddress: ORLEANS.address, startPostcode: ORLEANS.postcode, startCity: ORLEANS.city, startLatitude: ORLEANS.latitude, startLongitude: ORLEANS.longitude };
   const interventions = [
