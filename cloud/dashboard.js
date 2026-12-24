@@ -3465,7 +3465,7 @@ export const DASHBOARD = [
   "// Settings",
   "const settingKeys = [",
   "  'postcode', 'allowedDepartments', 'maxDistanceKm', 'fuelPriceEUR',",
-  "  'consumptionLPer100Km', 'extraCostPerKmEUR', 'roundTripTollsEUR',",
+  "  'consumptionLPer100Km', 'urssafRatePercent', 'extraCostPerKmEUR', 'roundTripTollsEUR',",
   "  'averageSpeedKmH', 'roadDistanceFactor', 'lowHourlyRateEUR', 'highHourlyRateEUR',",
   "  'alertsEnabled', 'alertMinHourlyEUR', 'alertIncludeRisk'",
   "];",
