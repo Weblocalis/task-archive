@@ -473,6 +473,43 @@ test("itinerary #5: detects overlapping times and incompatible travel", async ()
   assert.equal(travelRes.steps[1].planningState, "conflict");
 });
 
+test("candidate evaluation: route savings reduce marginal cost and added time", async () => {
+  const interventions = [
+    { id: "prev-saving", title: "Étape précédente", ...DOMPIERRE, date: "2026-12-24", startTime: "09:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" },
+    { id: "next-saving", title: "Étape suivante", ...ROCHEFORT, date: "2026-12-24", startTime: "13:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" }
+  ];
+  const itinerary = await computeItinerary(interventions, DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, makeMockRouter());
+  const routeLegFn = async (from, to) => {
+    const isPrev = from.latitude === DOMPIERRE.latitude && to.latitude === SAINT_PALAIS.latitude;
+    const isOut = from.latitude === SAINT_PALAIS.latitude && to.latitude === ROCHEFORT.latitude;
+    return {
+      distanceKm: isPrev || isOut ? 10 : 30,
+      durationMinutes: isPrev || isOut ? 20 : 60,
+      provider: "osrm",
+      source: "live",
+      estimated: false,
+      routingError: false,
+      routingStatus: "ok",
+      geometry: { type: "LineString", coordinates: [[from.longitude, from.latitude], [to.longitude, to.latitude]] }
+    };
+  };
+  const result = await evaluateCandidateInsertion({
+    taskId: "candidate-saving",
+    title: "Mission sur le trajet",
+    ...SAINT_PALAIS,
+    scheduledAt: "2026-12-24T11:00:00",
+    durationHours: 1,
+    amountEUR: 80
+  }, itinerary, baseCloudSettings, routeLegFn);
+
+  assert.equal(result.deltaDistanceKm, -10);
+  assert.equal(result.deltaTravelMinutes, -20);
+  assert.equal(result.deltaTravelCostEUR, -2.94);
+  assert.equal(result.marginalNetEUR, 65.98);
+  assert.equal(result.marginalHourlyEUR, 98.97);
+  assert.equal(result.compatible, true);
+});
+
 test("itinerary #6: evaluates candidate inserted between two accepted missions", async () => {
   const itinerary = await computeItinerary([
     { id: "a1", title: "Dompierre", ...DOMPIERRE, date: "2026-12-30", startTime: "08:00", durationMinutes: 60, amountEUR: 70, status: "acceptée" },
