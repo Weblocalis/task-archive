@@ -2563,16 +2563,6 @@ export const DASHBOARD = [
   "      <!-- Summary KPIs -->",
   "      <div class=\"kpi-grid\" style=\"margin-bottom:16px;\">",
   "        <div class=\"kpi-card\">",
-  "          <div class=\"kpi-label\">Acceptées</div>",
-  "          <div class=\"kpi-val num\" id=\"itinKpiActive\">0</div>",
-  "          <div class=\"kpi-sub\" id=\"itinKpiActiveSub\">0 terminée · 0 annulée</div>",
-  "        </div>",
-  "        <div class=\"kpi-card\">",
-  "          <div class=\"kpi-label\">Distance étapes</div>",
-  "          <div class=\"kpi-val num\" id=\"itinKpiKm\">0 km</div>",
-  "          <div class=\"kpi-sub\" id=\"itinKpiTravel\">0 min de route</div>",
-  "        </div>",
-  "        <div class=\"kpi-card\">",
   "          <div class=\"kpi-label\">Net estimé</div>",
   "          <div class=\"kpi-val num\" id=\"itinKpiNet\">—</div>",
   "          <div class=\"kpi-sub\" id=\"itinKpiGross\">Brut : 0 €</div>",
@@ -4846,10 +4836,10 @@ export const DASHBOARD = [
   "",
   "function renderItineraryKpis(summary) {",
   "  const s = summary || {};",
-  "  document.querySelector('#itinKpiActive').textContent = s.activeCount ?? 0;",
-  "  document.querySelector('#itinKpiActiveSub').textContent = (s.completedCount ?? 0) + ' terminée(s) · ' + (s.cancelledCount ?? 0) + ' annulée(s)';",
-  "  document.querySelector('#itinKpiKm').textContent = (s.totalDistanceKm ?? 0) + ' km';",
-  "  document.querySelector('#itinKpiTravel').textContent = formatDurationMin(s.totalTravelMinutes) + ' de route';",
+
+
+
+
   "  document.querySelector('#itinKpiNet').textContent = euro(s.totalNetEUR);",
   "  document.querySelector('#itinKpiGross').textContent = 'Brut : ' + euro(s.totalGrossEUR);",
   "  const alertsTotal = (s.conflictCount ?? 0) + (s.riskCount ?? 0);",
