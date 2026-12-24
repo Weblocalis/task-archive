@@ -42,7 +42,8 @@ test("scores a mission after estimated round-trip cost and travel time", () => {
   });
   assert.equal(result.roundTripKm, 26);
   assert.equal(result.estimatedTravelCostEUR, 9.1);
-  assert.equal(result.netEUR, 70.9);
+  assert.equal(result.netEUR, 53.9);
+  assert.equal(result.estimatedUrssafEUR, 17);
   assert.equal(result.rankLabel, "À considérer");
 });
 
@@ -183,13 +184,14 @@ test("computeMissionMetrics handles zero distance accurately including tolls", (
   assert.equal(noTolls.estimatedTravelHours, 0);
   assert.equal(noTolls.estimatedFuelCostEUR, 0);
   assert.equal(noTolls.estimatedTravelCostEUR, 0);
-  assert.equal(noTolls.netEUR, 80);
-  assert.equal(noTolls.effectiveHourlyEUR, 40);
+  assert.equal(noTolls.estimatedUrssafEUR, 16.96);
+  assert.equal(noTolls.netEUR, 63.04);
+  assert.equal(noTolls.effectiveHourlyEUR, 31.52);
   assert.equal(noTolls.rankLabel, "Très rentable");
 
   const withTolls = computeMissionMetrics({ taskId: "z2", amountEUR: 80, durationHours: 2, postcode: "45000" }, 0, { ...baseCloudSettings, roundTripTollsEUR: 10 });
-  assert.equal(withTolls.netEUR, 70);
-  assert.equal(withTolls.effectiveHourlyEUR, 35);
+  assert.equal(withTolls.netEUR, 53.04);
+  assert.equal(withTolls.effectiveHourlyEUR, 26.52);
 });
 
 test("computeMissionMetrics rejects null, empty, zero, or negative amount/duration/distance", () => {
@@ -1383,9 +1385,9 @@ test("audit: distinguishes classic Orléans profitability from nomadic marginal 
   assert.equal(ev.deltaTravelMinutes, 10);
   // Cost for 9.6 km at (8*1.8/100 + 0.15 = 0.294 EUR/km) = 2.82 EUR -> marginal net = 92.18 EUR
   assert.equal(ev.deltaTravelCostEUR, 2.82);
-  assert.equal(ev.marginalNetEUR, 92.18);
-  // Added time = 2h + 10/60h = 2.1667h -> 92.18 / 2.1667 = 42.54 EUR/h
-  assert.equal(ev.marginalHourlyEUR, 42.54);
+  assert.equal(ev.marginalNetEUR, 72.04);
+  // Added time = 2h + 10/60h = 2.1667h -> 72.04 / 2.1667 = 33.25 EUR/h
+  assert.equal(ev.marginalHourlyEUR, 33.25);
   assert.equal(ev.verdict, "Rentabilité améliorée par regroupement");
   assert.equal(ev.routingSource, "osrm");
   assert.equal(ev.routingEstimated, false);
@@ -1571,9 +1573,9 @@ test("min-30: scoreMission and computeMissionMetrics exclude < 30 EUR while keep
 
   const m30 = computeMissionMetrics({ taskId: "w30", amountEUR: 30, durationHours: 1, postcode: "45000" }, 0, baseCloudSettings, "45000");
   assert.equal(m30.excluded, false);
-  assert.equal(m30.netEUR, 30);
-  assert.equal(m30.effectiveHourlyEUR, 30);
-  assert.equal(m30.rankLabel, "Très rentable");
+  assert.equal(m30.netEUR, 23.64);
+  assert.equal(m30.effectiveHourlyEUR, 23.64);
+  assert.equal(m30.rankLabel, "À considérer");
 
   const m35 = scoreMission({ taskId: "s35", amountEUR: 35, durationHours: 1, postcode: "45000" }, 0, {});
   assert.equal(m35.excluded, false);
