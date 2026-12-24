@@ -78,10 +78,9 @@ export function scoreMission(mission, distanceKm, settings = {}) {
   }
 
   const oneWayRoadKm = distanceKm * roadFactor;
-  const roundTripKm = oneWayRoadKm * 2;
   const speed = settings.averageSpeedKmh ?? 60;
-  const travelHours = roundTripKm / Math.max(1, speed);
-  const travelCost = roundTripKm * (settings.costPerKmEUR ?? 0.35);
+  const travelHours = oneWayRoadKm / Math.max(1, speed);
+  const travelCost = oneWayRoadKm * (settings.costPerKmEUR ?? 0.35);
   const urssafRatePercent = Math.max(0, Math.min(100, Number(settings.urssafRatePercent ?? 21.2)));
   const estimatedUrssafEUR = Math.round(amount * urssafRatePercent) / 100;
   const net = amount - travelCost - estimatedUrssafEUR;
@@ -96,7 +95,8 @@ export function scoreMission(mission, distanceKm, settings = {}) {
   return {
     ...mission,
     distanceKm: Math.round(distanceKm * 10) / 10,
-    roundTripKm: Math.round(roundTripKm * 10) / 10,
+    roundTripKm: null,
+    oneWayKm: Math.round(oneWayRoadKm * 10) / 10,
     estimatedTravelHours: Math.round(travelHours * 100) / 100,
     estimatedTravelCostEUR: Math.round(travelCost * 100) / 100,
     estimatedUrssafEUR,
