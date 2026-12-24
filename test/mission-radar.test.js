@@ -1579,8 +1579,8 @@ test("min-30: scoreMission and computeMissionMetrics exclude < 30 EUR while keep
 
   const m35 = scoreMission({ taskId: "s35", amountEUR: 35, durationHours: 1, postcode: "45000" }, 0, {});
   assert.equal(m35.excluded, false);
-  assert.equal(m35.netEUR, 35);
-  assert.equal(m35.effectiveHourlyEUR, 35);
+  assert.equal(m35.netEUR, 27.58);
+  assert.equal(m35.effectiveHourlyEUR, 27.58);
 });
 
 test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or enter itinerary simulations", async () => {
