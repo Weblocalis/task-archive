@@ -17,7 +17,7 @@ Dans le dépôt `Weblocalis/task-archive` : **Settings → Secrets and variables
 
 | Nom | Valeur par défaut | Description |
 | --- | --- | --- |
-| `INGEST_URL` | `https://task-archive.compte-1.workers.dev/api/ingest` | Endpoint d'ingestion du Worker Cloudflare. |
+| `INGEST_URL` | `https://task-archive.weblocalis.workers.dev/api/ingest` | Endpoint d'ingestion du Worker Cloudflare. |
 | `PORTAL_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board` | Page du tableau des missions. |
 | `PORTAL_WELCOME_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome` | Page d'accueil / connexion du portail. |
 | `HOME_POSTCODE` | `45000` | Code postal de départ pour le rapport local JSON. |
