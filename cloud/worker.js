@@ -20,7 +20,7 @@ import {
   dispatchAlertNotification
 } from "./alerts.js";
 
-const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
+const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","oneWayKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTollsEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
 const GEO_TIMEOUT_MS = 4000;
@@ -210,10 +210,13 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
     };
   }
   const distanceKm = straightDistance * resolvedSettings.roadDistanceFactor;
-  const roundTripKm = distanceKm * 2;
-  const travelHours = roundTripKm / resolvedSettings.averageSpeedKmH;
-  const fuelCost = roundTripKm * resolvedSettings.consumptionLPer100Km / 100 * resolvedSettings.fuelPriceEUR;
-  const travelCost = fuelCost + roundTripKm * resolvedSettings.extraCostPerKmEUR + resolvedSettings.roundTripTollsEUR;
+  const oneWayKm = distanceKm;
+  const travelHours = oneWayKm / resolvedSettings.averageSpeedKmH;
+  const fuelCost = oneWayKm * resolvedSettings.consumptionLPer100Km / 100 * resolvedSettings.fuelPriceEUR;
+  // Classic profitability estimates the journey to the mission only. The next leg belongs
+  // to the nomadic itinerary, so no return home is assumed for an isolated mission.
+  const tollsEUR = Number(resolvedSettings.roundTripTollsEUR || 0) / 2;
+  const travelCost = fuelCost + oneWayKm * resolvedSettings.extraCostPerKmEUR + tollsEUR;
   const urssafEUR = Math.round(amount * resolvedSettings.urssafRatePercent / 100 * 100) / 100;
   const netEUR = Math.round((amount - travelCost - urssafEUR) * 100) / 100;
   const effectiveHourlyEUR = Math.round((netEUR / (duration + travelHours)) * 100) / 100;
@@ -233,9 +236,11 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
     ...mission,
     classicOriginPostcode: originCp || null,
     distanceKm: Math.round(distanceKm * 10) / 10,
-    roundTripKm: Math.round(roundTripKm * 10) / 10,
+    roundTripKm: null,
+    oneWayKm: Math.round(oneWayKm * 10) / 10,
     estimatedTravelHours: Math.round(travelHours * 100) / 100,
     estimatedFuelCostEUR: Math.round(fuelCost * 100) / 100,
+    estimatedTollsEUR: Math.round(tollsEUR * 100) / 100,
     estimatedUrssafEUR: urssafEUR,
     estimatedTravelCostEUR: Math.round(travelCost * 100) / 100,
     netEUR,
