@@ -1088,6 +1088,7 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
       safetyMarginMinutes: marginMin,
       marginAfterSafetyMinutes: bufferAfterTravelMinutes !== null ? bufferAfterTravelMinutes - marginMin : null,
       travelCostEUR,
+      estimatedUrssafEUR: amt !== null && amt > 0 ? Math.round(amt * Math.max(0, Math.min(100, toNum(costSettings && costSettings.urssafRatePercent) ?? 21.2))) / 100 : null,
       netEUR,
       effectiveHourlyEUR,
       profitabilityLabel,
