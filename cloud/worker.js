@@ -215,7 +215,7 @@ export function computeMissionMetrics(mission, straightDistance, settings, destP
   const fuelCost = oneWayKm * resolvedSettings.consumptionLPer100Km / 100 * resolvedSettings.fuelPriceEUR;
   // Classic profitability estimates the journey to the mission only. The next leg belongs
   // to the nomadic itinerary, so no return home is assumed for an isolated mission.
-  const tollsEUR = Number(resolvedSettings.roundTripTollsEUR || 0) / 2;
+  const tollsEUR = Number(resolvedSettings.roundTripTollsEUR || 0);
   const travelCost = fuelCost + oneWayKm * resolvedSettings.extraCostPerKmEUR + tollsEUR;
   const urssafEUR = Math.round(amount * resolvedSettings.urssafRatePercent / 100 * 100) / 100;
   const netEUR = Math.round((amount - travelCost - urssafEUR) * 100) / 100;
