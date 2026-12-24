@@ -82,7 +82,9 @@ export function scoreMission(mission, distanceKm, settings = {}) {
   const speed = settings.averageSpeedKmh ?? 60;
   const travelHours = roundTripKm / Math.max(1, speed);
   const travelCost = roundTripKm * (settings.costPerKmEUR ?? 0.35);
-  const net = amount - travelCost;
+  const urssafRatePercent = Math.max(0, Math.min(100, Number(settings.urssafRatePercent ?? 21.2)));
+  const estimatedUrssafEUR = Math.round(amount * urssafRatePercent) / 100;
+  const net = amount - travelCost - estimatedUrssafEUR;
   const totalHours = duration + travelHours;
   const hourly = net / totalHours;
   const minimum = settings.minimumHourlyEUR ?? 20;
@@ -97,6 +99,7 @@ export function scoreMission(mission, distanceKm, settings = {}) {
     roundTripKm: Math.round(roundTripKm * 10) / 10,
     estimatedTravelHours: Math.round(travelHours * 100) / 100,
     estimatedTravelCostEUR: Math.round(travelCost * 100) / 100,
+    estimatedUrssafEUR,
     netEUR: Math.round(net * 100) / 100,
     effectiveHourlyEUR: Math.round(hourly * 100) / 100,
     score,
