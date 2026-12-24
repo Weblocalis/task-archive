@@ -1052,7 +1052,9 @@ export async function computeItinerary(interventions, itinerarySettings = DEFAUL
     if (amt !== null && amt > 0 && hasDuration && (travelCostEUR !== null || !origin)) {
       const cost = travelCostEUR ?? 0;
       const travelHrs = leg ? leg.durationMinutes / 60 : 0;
-      netEUR = Math.round((amt - cost) * 100) / 100;
+      const urssafRate = Math.max(0, Math.min(100, toNum(costSettings && costSettings.urssafRatePercent) ?? 21.2));
+      const urssafEUR = Math.round(amt * urssafRate) / 100;
+      netEUR = Math.round((amt - cost - urssafEUR) * 100) / 100;
       effectiveHourlyEUR = Math.round((netEUR / (item.durationMinutes / 60 + travelHrs)) * 100) / 100;
       totalNetEUR += netEUR;
       hasAnyNet = true;
@@ -1313,7 +1315,9 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   const deltaTravelMinutes = Math.round(inMin + outMin - directMin);
   const deltaTravelCostEUR = computeLegCostEUR(Math.max(0, deltaDistanceKm), costSettings) ?? 0;
 
-  const marginalNetEUR = Math.round((amountEUR - deltaTravelCostEUR) * 100) / 100;
+  const urssafRate = Math.max(0, Math.min(100, toNum(costSettings && costSettings.urssafRatePercent) ?? 21.2));
+  const marginalUrssafEUR = Math.round(amountEUR * urssafRate) / 100;
+  const marginalNetEUR = Math.round((amountEUR - deltaTravelCostEUR - marginalUrssafEUR) * 100) / 100;
   const effectiveAddedHours = durationHours + Math.max(0, deltaTravelMinutes) / 60;
   const marginalHourlyEUR = Math.round((marginalNetEUR / Math.max(0.1, effectiveAddedHours)) * 100) / 100;
 
