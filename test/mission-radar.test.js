@@ -32,7 +32,7 @@ test("computes approximate distance using haversine", () => {
   assert.equal(distance, 0);
 });
 
-test("scores a mission after estimated round-trip cost and travel time", () => {
+test("scores a mission using outbound travel cost and time only", () => {
   const result = scoreMission({ taskId: "1", amountEUR: 80, durationHours: 2, postcode: "45000" }, 10, {
     costPerKmEUR: 0.35,
     roadDistanceFactor: 1.3,
@@ -40,9 +40,10 @@ test("scores a mission after estimated round-trip cost and travel time", () => {
     minimumHourlyEUR: 20,
     maximumDistanceKm: 100
   });
-  assert.equal(result.roundTripKm, 26);
-  assert.equal(result.estimatedTravelCostEUR, 9.1);
-  assert.equal(result.netEUR, 53.9);
+  assert.equal(result.roundTripKm, null);
+  assert.equal(result.oneWayKm, 13);
+  assert.equal(result.estimatedTravelCostEUR, 4.55);
+  assert.equal(result.netEUR, 58.45);
   assert.equal(result.estimatedUrssafEUR, 17);
   assert.equal(result.rankLabel, "À considérer");
 });
@@ -180,7 +181,8 @@ const baseCloudSettings = {
 test("computeMissionMetrics handles zero distance accurately including tolls", () => {
   const noTolls = computeMissionMetrics({ taskId: "z1", amountEUR: 80, durationHours: 2, postcode: "45000" }, 0, baseCloudSettings);
   assert.equal(noTolls.distanceKm, 0);
-  assert.equal(noTolls.roundTripKm, 0);
+  assert.equal(noTolls.roundTripKm, null);
+  assert.equal(noTolls.oneWayKm, 0);
   assert.equal(noTolls.estimatedTravelHours, 0);
   assert.equal(noTolls.estimatedFuelCostEUR, 0);
   assert.equal(noTolls.estimatedTravelCostEUR, 0);
@@ -1354,7 +1356,9 @@ test("audit: distinguishes classic Orléans profitability from nomadic marginal 
   );
   assert.equal(classic.classicOriginPostcode, "45000");
   assert.equal(classic.rankLabel, "Hors rayon");
-  assert.ok(classic.effectiveHourlyEUR < 0);
+  assert.ok(Number.isFinite(classic.effectiveHourlyEUR));
+  assert.equal(classic.roundTripKm, null);
+  assert.ok(classic.oneWayKm > 0);
 
   // Nomadic itinerary anchored at Dompierre-sur-Mer (17139) -> Saint-Palais (17420)
   const itinerary = await computeItinerary([
