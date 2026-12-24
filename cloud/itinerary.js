@@ -1260,7 +1260,10 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   }
 
   const manualOrigin = makeManualOrigin(itineraryResult && itineraryResult.settings);
-  const prevOrigin = prevStep ? makeOriginFromIntervention(prevStep) : manualOrigin;
+  // A completed historical mission is not the current parking anchor: when no upcoming accepted step precedes the candidate, use the manually updated current parking point first.
+  const prevOrigin = prevStep && prevStep.status === "acceptée"
+    ? makeOriginFromIntervention(prevStep)
+    : manualOrigin || (prevStep ? makeOriginFromIntervention(prevStep) : null);
   const nextDest = nextStep && nextStep.status === "acceptée" && isValidCoords(nextStep.latitude, nextStep.longitude)
     ? { latitude: nextStep.latitude, longitude: nextStep.longitude, label: formatLocationLabel(nextStep) }
     : null;
