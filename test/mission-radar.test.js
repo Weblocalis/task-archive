@@ -383,6 +383,38 @@ test("nomadic itinerary: current parking point overrides stale completed history
   assert.equal(res.steps.find((step) => step.id === "next-b").origin.interventionId, "next-a");
 });
 
+test("candidate evaluation: current parking point takes priority over completed history", async () => {
+  const settings = {
+    ...DEFAULT_ITINERARY_SETTINGS,
+    startAddress: ROCHEFORT.address,
+    startPostcode: ROCHEFORT.postcode,
+    startCity: ROCHEFORT.city,
+    startLatitude: ROCHEFORT.latitude,
+    startLongitude: ROCHEFORT.longitude
+  };
+  const itinerary = await computeItinerary([
+    { id: "done-old-candidate", title: "Mission terminée", ...DOMPIERRE, date: "2026-12-23", startTime: "09:00", durationMinutes: 120, amountEUR: 80, status: "terminée" }
+  ], settings, baseCloudSettings, makeMockRouter());
+
+  const calls = [];
+  const router = async (from, to) => {
+    calls.push({ from, to });
+    return makeMockRouter()(from, to);
+  };
+  const result = await evaluateCandidateInsertion({
+    taskId: "candidate-current-anchor",
+    title: "Mission candidate",
+    ...SAINT_PALAIS,
+    scheduledAt: "2026-12-24T11:00:00",
+    durationHours: 1,
+    amountEUR: 80
+  }, itinerary, baseCloudSettings, router);
+
+  assert.equal(result.compatible, true);
+  assert.equal(calls[0].from.latitude, ROCHEFORT.latitude);
+  assert.equal(calls[0].from.longitude, ROCHEFORT.longitude);
+});
+
 test("itinerary #2: chains three missions across multiple days without ever returning home", async () => {
   const settings = { ...DEFAULT_ITINERARY_SETTINGS, startAddress: ORLEANS.address, startPostcode: ORLEANS.postcode, startCity: ORLEANS.city, startLatitude: ORLEANS.latitude, startLongitude: ORLEANS.longitude };
   const interventions = [
