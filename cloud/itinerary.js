@@ -1321,13 +1321,16 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
 
   const deltaDistanceKm = Math.round((inDist + outDist - directDist) * 10) / 10;
   const deltaTravelMinutes = Math.round(inMin + outMin - directMin);
-  const deltaTravelCostEUR = computeLegCostEUR(Math.max(0, deltaDistanceKm), costSettings) ?? 0;
+  // Keep the signed route delta: a shorter route than the baseline is a real travel-cost/time saving.
+  const absoluteDeltaCostEUR = computeLegCostEUR(Math.abs(deltaDistanceKm), costSettings) ?? 0;
+  const deltaTravelCostEUR = deltaDistanceKm < 0 ? -absoluteDeltaCostEUR : absoluteDeltaCostEUR;
 
   const urssafRate = Math.max(0, Math.min(100, toNum(costSettings && costSettings.urssafRatePercent) ?? 21.2));
   const marginalUrssafEUR = Math.round(amountEUR * urssafRate) / 100;
   const marginalNetEUR = Math.round((amountEUR - deltaTravelCostEUR - marginalUrssafEUR) * 100) / 100;
-  const effectiveAddedHours = durationHours + Math.max(0, deltaTravelMinutes) / 60;
-  const marginalHourlyEUR = Math.round((marginalNetEUR / Math.max(0.1, effectiveAddedHours)) * 100) / 100;
+  // Signed added route time matters: the candidate may shorten the itinerary.
+  const effectiveAddedHours = Math.max(0.1, durationHours + deltaTravelMinutes / 60);
+  const marginalHourlyEUR = Math.round((marginalNetEUR / effectiveAddedHours) * 100) / 100;
 
   const activeLegs = [legIn, legOut, directLeg].filter(Boolean);
   const routingEstimated = activeLegs.some((l) => Boolean(l.estimated));
