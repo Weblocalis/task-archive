@@ -3028,7 +3028,6 @@ export const DASHBOARD = [
   "        <summary>Historique des imports et exécutions</summary>",
   "        <div class=\"import-accordion-body\">",
   "      <p class=\"panel-desc\">30 dernières entrées enregistrées dans la base.</p>",
-  "      <p class=\"panel-desc\">30 dernières entrées enregistrées dans la base.</p>",
   "      <div id=\"runsHistory\" style=\"display: flex; flex-direction: column; gap: 8px; font-size: 0.85rem; color: var(--text-muted);\">Chargement…</div>",
   "        </div>",
   "      </details>",
