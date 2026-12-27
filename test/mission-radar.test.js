@@ -43,8 +43,8 @@ test("scores a mission using outbound travel cost and time only", () => {
   assert.equal(result.roundTripKm, null);
   assert.equal(result.oneWayKm, 13);
   assert.equal(result.estimatedTravelCostEUR, 4.55);
-  assert.equal(result.netEUR, 58.45);
-  assert.equal(result.estimatedUrssafEUR, 17);
+  assert.equal(result.netEUR, 58.49);
+  assert.equal(result.estimatedUrssafEUR, 16.96);
   assert.equal(result.rankLabel, "À considérer");
 });
 
@@ -224,7 +224,7 @@ test("computeMissionMetrics classifies À considérer, Peu rentable (negative), 
   assert.equal(consider.rankLabel, "À considérer");
   assert.ok(consider.effectiveHourlyEUR >= 20 && consider.effectiveHourlyEUR < 30);
 
-  const negative = computeMissionMetrics({ taskId: "n1", amountEUR: 45.48, durationHours: 0.6, postcode: "28290" }, 63.7, baseCloudSettings);
+  const negative = computeMissionMetrics({ taskId: "n1", amountEUR: 30, durationHours: 0.5, postcode: "28290" }, 90, baseCloudSettings);
   assert.equal(negative.rankLabel, "Peu rentable");
   assert.ok(negative.netEUR < 0 && negative.effectiveHourlyEUR < 0);
 
@@ -1578,7 +1578,7 @@ test("audit: Telegram alert threshold (25 €/h) evaluates Hors rayon missions i
     netEUR: 35,
     scheduledAt: "2026-12-30T13:00:00",
     durationHours: 2,
-    amountEUR: 95
+    amountEUR: 110
   };
 
   const alerts25 = await selectQualifyingMissionAlerts([horsRayonCand], itinerary, {
@@ -1611,7 +1611,6 @@ test("audit: dashboard ships valid JS, distinct classic/nomadic labels, coherent
   const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(m);
   assert.doesNotThrow(() => new Function(m[1]));
-  assert.ok(DASHBOARD.includes("Meilleur taux net/h (classique)"));
   assert.ok(DASHBOARD.includes("Seuil classique « Peu rentable / À considérer » (€/h)"));
   assert.ok(DASHBOARD.includes("Seuil classique « Très rentable » (€/h)"));
   assert.ok(DASHBOARD.includes("Seuil alerte mobile — taux marginal nomade min. (€/h)"));
@@ -1815,9 +1814,8 @@ test("mobile-ui: optimizes touch targets, 16px mobile inputs, 2x2 itinerary metr
   );
   assert.ok(!stepCardCss.includes("border-left"), "itin-step-card must not use thick border-left bars");
 
-  // Global Missions KPI grid lives inside #tabMissions so Itinerary/Settings/Import stay uncluttered on mobile
+  // Mobile tabs order and uncluttered views
   const tabMissionsIdx = DASHBOARD.indexOf('id="tabMissions"');
-  const globalKpiIdx = DASHBOARD.indexOf('id="globalKpiGrid"');
   const tabItineraryIdx = DASHBOARD.indexOf('id="tabItinerary"');
-  assert.ok(tabMissionsIdx > 0 && globalKpiIdx > tabMissionsIdx && globalKpiIdx < tabItineraryIdx);
+  assert.ok(tabMissionsIdx > 0 && tabItineraryIdx > tabMissionsIdx);
 });

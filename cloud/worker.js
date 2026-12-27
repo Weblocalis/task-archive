@@ -127,8 +127,8 @@ export function validateSettings(input) {
     let raw = input[key];
     if (key === "minHourlyRateEUR" && (raw === undefined || raw === null || raw === "")) {
       raw = input.lowHourlyRateEUR ?? SETTINGS_DEFAULTS.minHourlyRateEUR;
-    } else if (key === "alertMinHourlyEUR" && (raw === undefined || raw === null || raw === "")) {
-      raw = SETTINGS_DEFAULTS.alertMinHourlyEUR;
+    } else if (raw === undefined || raw === null || raw === "") {
+      raw = SETTINGS_DEFAULTS[key];
     }
     const value = Number(raw);
     if (!Number.isFinite(value) || value < 0 || value > 10000) throw new Error("Valeur invalide : " + key);
