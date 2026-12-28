@@ -16,9 +16,60 @@ import {
 import {
   ensureAlertsSchema,
   getAlertChannelStatus,
+  isInQuietHours,
   selectQualifyingMissionAlerts,
-  dispatchAlertNotification
+  dispatchAlertNotification,
+  dispatchDailyDigest
 } from "./alerts.js";
+
+const ALLOWED_TRACKING_STATUSES = ["nouvelle", "a_suivre", "en_attente", "ignoree"];
+const TIME_HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+async function ensureMissionTrackingSchema(env) {
+  if (!env || !env.DB) return;
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS mission_tracking (" +
+      "task_id TEXT PRIMARY KEY, " +
+      "status TEXT NOT NULL DEFAULT 'nouvelle', " +
+      "note TEXT NOT NULL DEFAULT '', " +
+      "updated_at TEXT NOT NULL)"
+  ).run();
+}
+
+async function loadMissionTrackingMap(env) {
+  await ensureMissionTrackingSchema(env);
+  const { results = [] } = await env.DB.prepare(
+    "SELECT task_id, status, note, updated_at FROM mission_tracking"
+  ).all();
+  const map = new Map();
+  for (const r of results) {
+    if (!r || !r.task_id) continue;
+    map.set(r.task_id, {
+      status: ALLOWED_TRACKING_STATUSES.includes(r.status) ? r.status : "nouvelle",
+      note: String(r.note || ""),
+      updatedAt: r.updated_at || null
+    });
+  }
+  return map;
+}
+
+function localDateKey(date) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Paris",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(date);
+}
+
+function localDateLabel(date) {
+  return new Intl.DateTimeFormat("fr-FR", {
+    timeZone: "Europe/Paris",
+    weekday: "long",
+    day: "numeric",
+    month: "long"
+  }).format(date);
+}
 
 const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","oneWayKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTollsEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
@@ -98,7 +149,29 @@ function cloudDistanceKm(from, to) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.latitude)) * Math.cos(rad(to.latitude)) * Math.sin(dLon / 2) ** 2;
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-const SETTINGS_DEFAULTS = { postcode: "", allowedDepartments: "", maxDistanceKm: 150, fuelPriceEUR: 1.8, consumptionLPer100Km: 8, urssafRatePercent: 21.2, extraCostPerKmEUR: 0.15, roundTripTollsEUR: 0, averageSpeedKmH: 60, roadDistanceFactor: 1.3, minHourlyRateEUR: 20, lowHourlyRateEUR: 20, highHourlyRateEUR: 30, alertsEnabled: true, alertMinHourlyEUR: 25, alertIncludeRisk: false };
+const SETTINGS_DEFAULTS = {
+  postcode: "",
+  allowedDepartments: "",
+  maxDistanceKm: 150,
+  fuelPriceEUR: 1.8,
+  consumptionLPer100Km: 8,
+  urssafRatePercent: 21.2,
+  extraCostPerKmEUR: 0.15,
+  roundTripTollsEUR: 0,
+  averageSpeedKmH: 60,
+  roadDistanceFactor: 1.3,
+  minHourlyRateEUR: 20,
+  lowHourlyRateEUR: 20,
+  highHourlyRateEUR: 30,
+  alertsEnabled: true,
+  alertMinHourlyEUR: 25,
+  alertIncludeRisk: false,
+  alertQuietHoursEnabled: false,
+  alertQuietStart: "22:00",
+  alertQuietEnd: "07:00",
+  alertDailyDigestEnabled: false,
+  alertDailyDigestTime: "07:30"
+};
 async function getSettings(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
   const row = await env.DB.prepare("SELECT payload FROM mission_radar_settings WHERE id = 1").first();
@@ -136,6 +209,18 @@ export function validateSettings(input) {
   }
   settings.alertsEnabled = parseOptionalBool(input.alertsEnabled, SETTINGS_DEFAULTS.alertsEnabled);
   settings.alertIncludeRisk = parseOptionalBool(input.alertIncludeRisk, SETTINGS_DEFAULTS.alertIncludeRisk);
+  settings.alertQuietHoursEnabled = parseOptionalBool(input.alertQuietHoursEnabled, SETTINGS_DEFAULTS.alertQuietHoursEnabled);
+  settings.alertDailyDigestEnabled = parseOptionalBool(input.alertDailyDigestEnabled, SETTINGS_DEFAULTS.alertDailyDigestEnabled);
+
+  const timeFields = ["alertQuietStart", "alertQuietEnd", "alertDailyDigestTime"];
+  for (const key of timeFields) {
+    const raw = input[key] !== undefined && input[key] !== null && String(input[key]).trim() !== ""
+      ? String(input[key]).trim()
+      : SETTINGS_DEFAULTS[key];
+    if (!TIME_HHMM_RE.test(raw)) throw new Error("Format horaire invalide (HH:MM) : " + key);
+    settings[key] = raw;
+  }
+
   if (settings.urssafRatePercent > 100 || settings.averageSpeedKmH < 5 || settings.roadDistanceFactor < 1 || settings.roadDistanceFactor > 3 || settings.consumptionLPer100Km > 100 || settings.highHourlyRateEUR < settings.lowHourlyRateEUR) throw new Error("Vérifie vitesse, facteur routier, consommation et seuils horaires.");
   return settings;
 }
@@ -306,6 +391,8 @@ async function ingest(request, env) {
     const channels = getAlertChannelStatus(env);
     if (settings.alertsEnabled === false) {
       alertsSummary.skippedReason = "disabled";
+    } else if (isInQuietHours(now, settings)) {
+      alertsSummary.skippedReason = "quiet-hours";
     } else if (!channels.telegram && !channels.webhook) {
       alertsSummary.skippedReason = "no-channel";
     } else {
@@ -314,12 +401,18 @@ async function ingest(request, env) {
         "SELECT task_id FROM mission_alerts WHERE status = 'sent'"
       ).all();
       const alreadyNotifiedIds = new Set(sentRows.map((r) => r.task_id).filter(Boolean));
+      const trackingMap = await loadMissionTrackingMap(env);
+      const ignoredTaskIds = new Set();
+      for (const [tid, tr] of trackingMap.entries()) {
+        if (tr.status === "ignoree") ignoredTaskIds.add(tid);
+      }
       const itinerary = await buildItineraryPayload(env);
       const memCache = new Map();
       const routeLegFn = (from, to) => getRouteLeg(from, to, { env, costSettings: settings, memCache });
       const candidates = await selectQualifyingMissionAlerts(scoredMissions, itinerary, settings, {
         existingTaskIds,
         alreadyNotifiedIds,
+        ignoredTaskIds,
         resolveCoords: (cp) => cloudCoordinates(cp, postcodeCache),
         routeLegFn
       });
@@ -417,6 +510,51 @@ async function buildItineraryPayload(env, { forceRefresh = false, retryIntervent
       forceRefresh: Boolean(forceRefresh || (retryInterventionId && ctx && ctx.interventionId === retryInterventionId))
     });
   return computeItinerary(interventions, itinerarySettings, costSettings, routeLegFn);
+}
+
+async function buildDailyDigestPayload(env, nowDate = new Date()) {
+  const [itinerary, trackingMap] = await Promise.all([
+    buildItineraryPayload(env),
+    loadMissionTrackingMap(env)
+  ]);
+  const nowMs = nowDate.getTime();
+  const nextSteps = (itinerary.steps || []).filter(
+    (s) => s.status === "acceptée" && (!Number.isFinite(s.endUtcMs) || s.endUtcMs >= nowMs)
+  );
+  const warnings = [];
+  for (const s of nextSteps) {
+    for (const a of s.alerts || []) {
+      if (a.level === "error" || a.code === "tight-margin") {
+        warnings.push({ interventionId: s.id, title: s.title, level: a.level, code: a.code, message: a.message });
+      }
+    }
+  }
+  const { results: mRows = [] } = await env.DB.prepare(
+    "SELECT payload FROM missions ORDER BY updated_at DESC LIMIT 200"
+  ).all();
+  const topOpportunities = mRows
+    .map((r) => {
+      const m = JSON.parse(r.payload);
+      const tr = trackingMap.get(m.taskId);
+      return { ...m, trackingStatus: tr ? tr.status : "nouvelle" };
+    })
+    .filter((m) => !m.excluded && m.trackingStatus !== "ignoree" && evaluateTaskAmountEligibility(m.amountEUR).eligible)
+    .filter((m) => Number.isFinite(Number(m.effectiveHourlyEUR)))
+    .sort((a, b) => {
+      const starA = a.trackingStatus === "a_suivre" ? 1 : 0;
+      const starB = b.trackingStatus === "a_suivre" ? 1 : 0;
+      if (starB !== starA) return starB - starA;
+      return Number(b.effectiveHourlyEUR) - Number(a.effectiveHourlyEUR);
+    })
+    .slice(0, 3);
+
+  return {
+    dateKey: localDateKey(nowDate),
+    dateLabel: localDateLabel(nowDate),
+    nextSteps,
+    warnings,
+    topOpportunities
+  };
 }
 
 async function tryAutoGeocode(address, postcode, city) {
@@ -759,6 +897,36 @@ export default {
       }, env);
       return json({ ok: res.sent, channel: res.channel, results: res.results, errors: res.errors }, res.sent ? 200 : 502);
     }
+    if (url.pathname === "/api/alerts/digest" && request.method === "POST") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      const channels = getAlertChannelStatus(env);
+      if (!channels.telegram && !channels.webhook) {
+        return json({ error: "Aucun canal configuré côté Worker (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID ou ALERT_WEBHOOK_URL)." }, 400);
+      }
+      const now = new Date();
+      const digest = await buildDailyDigestPayload(env, now);
+      const res = await dispatchDailyDigest(digest, env);
+      await ensureAlertsSchema(env);
+      const digestId = `digest-${digest.dateKey}`;
+      await env.DB.prepare(
+        "INSERT INTO mission_alerts (task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(task_id) DO UPDATE SET channel=excluded.channel, status=excluded.status, error_message=excluded.error_message, created_at=excluded.created_at"
+      ).bind(
+        digestId,
+        `Résumé quotidien (${digest.dateLabel})`,
+        "",
+        `${digest.nextSteps.length} étape(s) · ${digest.warnings.length} alerte(s)`,
+        null,
+        null,
+        null,
+        res.channel || "none",
+        res.sent ? "sent" : "failed",
+        res.errors && res.errors.length ? res.errors.join(" | ").slice(0, 240) : null,
+        now.toISOString()
+      ).run();
+      return json({ ok: res.sent, channel: res.channel, digest: { dateLabel: digest.dateLabel, nextStepsCount: digest.nextSteps.length, warningsCount: digest.warnings.length, opportunitiesCount: digest.topOpportunities.length }, results: res.results, errors: res.errors }, res.sent ? 200 : 502);
+    }
     if (url.pathname === "/api/alerts/history" && request.method === "GET") {
       if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
       await ensureAlertsSchema(env);
@@ -781,8 +949,44 @@ export default {
     }
     if (url.pathname === "/api/health") return json({ status: "ok", service: "Mission Radar Cloud" });
     if (url.pathname === "/api/missions" && request.method === "GET") {
-      const { results = [] } = await env.DB.prepare("SELECT payload, updated_at FROM missions ORDER BY updated_at DESC LIMIT 200").all();
-      return json({ missions: results.map((r) => ({ ...JSON.parse(r.payload), updatedAt: r.updated_at })) });
+      const [{ results = [] }, trackingMap] = await Promise.all([
+        env.DB.prepare("SELECT payload, updated_at FROM missions ORDER BY updated_at DESC LIMIT 200").all(),
+        loadMissionTrackingMap(env)
+      ]);
+      return json({
+        missions: results.map((r) => {
+          const parsed = JSON.parse(r.payload);
+          const tr = trackingMap.get(parsed.taskId);
+          return {
+            ...parsed,
+            updatedAt: r.updated_at,
+            trackingStatus: tr ? tr.status : "nouvelle",
+            trackingNote: tr ? tr.note : "",
+            trackingUpdatedAt: tr ? tr.updatedAt : null
+          };
+        })
+      });
+    }
+    const trackingMatch = url.pathname.match(/^\/api\/missions\/([A-Za-z0-9._-]{1,128})\/tracking$/);
+    if (trackingMatch && (request.method === "PUT" || request.method === "POST")) {
+      const taskId = decodeURIComponent(trackingMatch[1]);
+      let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+      const rawStatus = input.status !== undefined ? String(input.status).trim() : null;
+      await ensureMissionTrackingSchema(env);
+      const existing = await env.DB.prepare("SELECT status, note FROM mission_tracking WHERE task_id = ?").bind(taskId).first();
+      const status = rawStatus !== null ? rawStatus : (existing ? existing.status : "nouvelle");
+      if (!ALLOWED_TRACKING_STATUSES.includes(status)) {
+        return json({ error: "Statut invalide (nouvelle, a_suivre, en_attente, ignoree)." }, 400);
+      }
+      const note = input.note !== undefined
+        ? String(input.note || "").trim().slice(0, 500)
+        : (existing ? String(existing.note || "") : "");
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        "INSERT INTO mission_tracking (task_id, status, note, updated_at) VALUES (?, ?, ?, ?) " +
+        "ON CONFLICT(task_id) DO UPDATE SET status=excluded.status, note=excluded.note, updated_at=excluded.updated_at"
+      ).bind(taskId, status, note, now).run();
+      return json({ taskId, trackingStatus: status, trackingNote: note, trackingUpdatedAt: now });
     }
     if (url.pathname === "/api/runs" && request.method === "GET") {
       const { results = [] } = await env.DB.prepare("SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 30").all();
@@ -797,11 +1001,53 @@ export default {
     return json({ error: "Not found" }, 404);
   },
   async scheduled(event, env, ctx) {
-    const time = localTime(new Date(event.scheduledTime));
+    const nowDate = new Date(event.scheduledTime);
+    const time = localTime(nowDate);
+
+    // Optional daily morning digest (dispatched at most once per Paris calendar day)
+    try {
+      const settings = await getSettings(env);
+      const channels = getAlertChannelStatus(env);
+      if (settings.alertDailyDigestEnabled && time === settings.alertDailyDigestTime && (channels.telegram || channels.webhook)) {
+        const digestId = `digest-${localDateKey(nowDate)}`;
+        await ensureAlertsSchema(env);
+        const alreadySent = await env.DB.prepare("SELECT status FROM mission_alerts WHERE task_id = ?").bind(digestId).first();
+        if (!alreadySent || alreadySent.status !== "sent") {
+          ctx.waitUntil((async () => {
+            try {
+              const digest = await buildDailyDigestPayload(env, nowDate);
+              const res = await dispatchDailyDigest(digest, env);
+              await env.DB.prepare(
+                "INSERT INTO mission_alerts (task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+                "ON CONFLICT(task_id) DO UPDATE SET channel=excluded.channel, status=excluded.status, error_message=excluded.error_message, created_at=excluded.created_at"
+              ).bind(
+                digestId,
+                `Résumé quotidien (${digest.dateLabel})`,
+                "",
+                `${digest.nextSteps.length} étape(s) · ${digest.warnings.length} alerte(s)`,
+                null,
+                null,
+                null,
+                res.channel || "none",
+                res.sent ? "sent" : "failed",
+                res.errors && res.errors.length ? res.errors.join(" | ").slice(0, 240) : null,
+                nowDate.toISOString()
+              ).run();
+            } catch (digestErr) {
+              console.warn("[Digest] Failed:", (digestErr && digestErr.message) || digestErr);
+            }
+          })());
+        }
+      }
+    } catch (err) {
+      console.warn("[Scheduled] Digest check failed:", (err && err.message) || err);
+    }
+
     const slots = (env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00").split(",").map((s) => s.trim());
     if (!slots.includes(time)) return;
     if (!env.COLLECTOR_URL || !env.INGEST_TOKEN) {
-      await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, new Date(event.scheduledTime).toISOString()).run();
+      await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, nowDate.toISOString()).run();
       return;
     }
     ctx.waitUntil((async () => {
@@ -812,7 +1058,7 @@ export default {
           method: "POST",
           signal: controller.signal,
           headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" },
-          body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: new Date(event.scheduledTime).toISOString() })
+          body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: nowDate.toISOString() })
         });
         if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);
         const payload = await response.text();

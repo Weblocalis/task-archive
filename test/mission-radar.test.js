@@ -283,8 +283,11 @@ import {
 } from "../cloud/itinerary.js";
 import {
   getAlertChannelStatus,
+  isInQuietHours,
   formatTelegramAlertMessage,
+  formatTelegramDailyDigestMessage,
   dispatchAlertNotification,
+  dispatchDailyDigest,
   selectQualifyingMissionAlerts
 } from "../cloud/alerts.js";
 import { DASHBOARD } from "../cloud/dashboard.js";
@@ -1818,4 +1821,171 @@ test("mobile-ui: optimizes touch targets, 16px mobile inputs, 2x2 itinerary metr
   const tabMissionsIdx = DASHBOARD.indexOf('id="tabMissions"');
   const tabItineraryIdx = DASHBOARD.indexOf('id="tabItinerary"');
   assert.ok(tabMissionsIdx > 0 && tabItineraryIdx > tabMissionsIdx);
+});
+
+test("field-tracking: saves status/note per taskId, merges into GET /api/missions, validates status, and skips ignored missions in alerts", async () => {
+  const env = makeInMemoryEnv("track-tok");
+  const auth = { authorization: "Bearer track-tok", "content-type": "application/json" };
+
+  await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      snapshot: true,
+      missions: [
+        { taskId: "t-track-1", title: "Montage bureau", postcode: "17139", durationHours: 2, amountEUR: 90, scheduledAt: "2026-12-30T14:00:00" },
+        { taskId: "t-track-2", title: "Étagères", postcode: "17139", durationHours: 1, amountEUR: 60, scheduledAt: "2026-12-30T17:00:00" }
+      ]
+    })
+  }), env);
+
+  // Invalid tracking status rejected cleanly
+  const badRes = await worker.fetch(new Request("https://local/api/missions/t-track-1/tracking", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "invalide" })
+  }), env);
+  assert.equal(badRes.status, 400);
+
+  // Save a_suivre + note on t-track-1 and ignoree on t-track-2
+  const ok1 = await worker.fetch(new Request("https://local/api/missions/t-track-1/tracking", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "a_suivre", note: "Prévoir perceuse" })
+  }), env);
+  assert.equal(ok1.status, 200);
+  const ok2 = await worker.fetch(new Request("https://local/api/missions/t-track-2/tracking", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "ignoree" })
+  }), env);
+  assert.equal(ok2.status, 200);
+
+  const { missions } = await (await worker.fetch(new Request("https://local/api/missions"), env)).json();
+  const m1 = missions.find((m) => m.taskId === "t-track-1");
+  const m2 = missions.find((m) => m.taskId === "t-track-2");
+  assert.equal(m1.trackingStatus, "a_suivre");
+  assert.equal(m1.trackingNote, "Prévoir perceuse");
+  assert.equal(m2.trackingStatus, "ignoree");
+
+  // selectQualifyingMissionAlerts skips ignored mission completely
+  const selected = await selectQualifyingMissionAlerts(
+    [
+      { taskId: "t-track-2", title: "Ignorée", postcode: "17139", latitude: DOMPIERRE.latitude, longitude: DOMPIERRE.longitude, durationHours: 2, amountEUR: 120, scheduledAt: "2026-12-30T15:00:00", trackingStatus: "ignoree" },
+      { taskId: "t-track-3", title: "Admissible", postcode: "17139", latitude: DOMPIERRE.latitude, longitude: DOMPIERRE.longitude, durationHours: 2, amountEUR: 120, scheduledAt: "2026-12-30T15:00:00", trackingStatus: "a_suivre" }
+    ],
+    { settings: { safetyMarginMinutes: 20 }, steps: [] },
+    { alertMinHourlyEUR: 20 },
+    { ignoredTaskIds: new Set(["t-track-2"]) }
+  );
+  assert.deepEqual(selected.map((x) => x.mission.taskId), ["t-track-3"]);
+});
+
+test("alerts-quiet-hours: handles overnight & daytime windows and validates HH:MM settings", () => {
+  const s = validateSettings({
+    postcode: "45000",
+    alertQuietHoursEnabled: true,
+    alertQuietStart: "22:00",
+    alertQuietEnd: "07:00",
+    alertDailyDigestEnabled: true,
+    alertDailyDigestTime: "07:30"
+  });
+  assert.equal(s.alertQuietHoursEnabled, true);
+  assert.equal(s.alertQuietStart, "22:00");
+  assert.equal(s.alertQuietEnd, "07:00");
+  assert.equal(s.alertDailyDigestEnabled, true);
+  assert.equal(s.alertDailyDigestTime, "07:30");
+
+  // Reject invalid HH:MM
+  assert.throws(() => validateSettings({ postcode: "45000", alertQuietStart: "25:99" }));
+
+  // 2026-12-28T22:30Z -> 23:30 Paris (quiet)
+  assert.equal(isInQuietHours("2026-12-28T22:30:00Z", s), true);
+  // 2026-12-28T05:30Z -> 06:30 Paris (quiet)
+  assert.equal(isInQuietHours("2026-12-28T05:30:00Z", s), true);
+  // 2026-12-28T11:00Z -> 12:00 Paris (active)
+  assert.equal(isInQuietHours("2026-12-28T11:00:00Z", s), false);
+
+  // Daytime quiet window 12:00 -> 14:00
+  const midday = { alertQuietHoursEnabled: true, alertQuietStart: "12:00", alertQuietEnd: "14:00" };
+  assert.equal(isInQuietHours("2026-12-28T12:00:00Z", midday), true); // 13:00 Paris
+  assert.equal(isInQuietHours("2026-12-28T14:00:00Z", midday), false); // 15:00 Paris
+});
+
+test("alerts-digest: formats morning summary, enforces auth on POST /api/alerts/digest, and dispatches via Telegram", async () => {
+  const html = formatTelegramDailyDigestMessage({
+    dateLabel: "mardi 29 décembre",
+    nextSteps: [{ title: "Valérie", date: "2026-12-29", startTime: "09:00", postcode: "17420", city: "Saint-Palais", recommendedDepartureTime: "07:45", latitude: 45.65, longitude: -1.08 }],
+    warnings: [{ title: "Yves", message: "Marge serrée (10 min < 20 min)" }],
+    topOpportunities: [{ title: "PAX 3 portes", postcode: "17000", amountEUR: 110, effectiveHourlyEUR: 38.5, trackingStatus: "a_suivre" }]
+  });
+  assert.ok(html.includes("mardi 29 décembre"));
+  assert.ok(html.includes("Valérie"));
+  assert.ok(html.includes("07:45"));
+  assert.ok(html.includes("Marge serrée"));
+  assert.ok(html.includes("PAX 3 portes"));
+  assert.ok(html.includes("Google Maps"));
+  assert.ok(html.includes("Waze"));
+
+  const env = makeInMemoryEnv("digest-tok");
+  env.TELEGRAM_BOT_TOKEN = "fake-bot";
+  env.TELEGRAM_CHAT_ID = "12345";
+
+  // 401 without auth
+  const unauth = await worker.fetch(new Request("https://local/api/alerts/digest", { method: "POST" }), env);
+  assert.equal(unauth.status, 401);
+
+  const origFetch = globalThis.fetch;
+  let capturedBody = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.telegram.org")) {
+      capturedBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const res = await worker.fetch(new Request("https://local/api/alerts/digest", {
+      method: "POST",
+      headers: { authorization: "Bearer digest-tok" }
+    }), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.channel, "telegram");
+    assert.ok(capturedBody && capturedBody.text.includes("Résumé Mission Radar"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Direct dispatchDailyDigest returns clean error when no channel configured
+  const noChan = await dispatchDailyDigest({ dateLabel: "Test" }, {});
+  assert.equal(noChan.sent, false);
+  assert.equal(noChan.channel, "none");
+});
+
+test("field-ui: dashboard ships field home, conflict banners, impact modal, tracking chips, and quiet/digest controls with valid JS", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+
+  for (const id of [
+    "fieldHome",
+    "fieldNextCard",
+    "fieldOppsCard",
+    "fieldConflictsBanner",
+    "itinConflictsBanner",
+    "impactModal",
+    "chipASuivre",
+    "chipEnAttente",
+    "chipIgnorees",
+    "cfg-alertQuietHoursEnabled",
+    "cfg-alertQuietStart",
+    "cfg-alertQuietEnd",
+    "cfg-alertDailyDigestEnabled",
+    "cfg-alertDailyDigestTime",
+    "sendDigestBtn"
+  ]) {
+    assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
+  }
 });

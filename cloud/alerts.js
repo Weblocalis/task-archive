@@ -11,6 +11,37 @@ import {
 const ALERT_TIMEOUT_MS = 5000;
 const MAX_ALERTS_PER_INGEST = 5;
 
+function parseTimeToMinutes(hhmm) {
+  const m = String(hhmm || "").trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function getParisTimeMinutes(dateInput) {
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+  if (!Number.isFinite(dt.getTime())) return null;
+  const formatted = new Intl.DateTimeFormat("fr-FR", {
+    timeZone: "Europe/Paris",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).format(dt);
+  return parseTimeToMinutes(formatted);
+}
+
+export function isInQuietHours(dateInput, settings = {}) {
+  if (!settings || !settings.alertQuietHoursEnabled) return false;
+  const startMin = parseTimeToMinutes(settings.alertQuietStart || "22:00");
+  const endMin = parseTimeToMinutes(settings.alertQuietEnd || "07:00");
+  const nowMin = getParisTimeMinutes(dateInput);
+  if (startMin === null || endMin === null || nowMin === null || startMin === endMin) return false;
+  if (startMin < endMin) {
+    return nowMin >= startMin && nowMin < endMin;
+  }
+  // Overnight quiet window (e.g. 22:00 -> 07:00)
+  return nowMin >= startMin || nowMin < endMin;
+}
+
 export async function ensureAlertsSchema(env) {
   if (!env || !env.DB) return;
   await env.DB.prepare(
@@ -119,6 +150,149 @@ export function formatTelegramAlertMessage(alertItem) {
   if (links.length) lines.push(links.join(" · "));
 
   return lines.join("\n");
+}
+
+export function formatTelegramDailyDigestMessage(digest = {}) {
+  const dateLabel = String(digest.dateLabel || "Aujourd'hui").trim();
+  const nextSteps = Array.isArray(digest.nextSteps) ? digest.nextSteps : [];
+  const warnings = Array.isArray(digest.warnings) ? digest.warnings : [];
+  const opportunities = Array.isArray(digest.topOpportunities) ? digest.topOpportunities : [];
+
+  const lines = [`☀️ <b>Résumé Mission Radar — ${escapeHtml(dateLabel)}</b>`];
+
+  if (nextSteps.length) {
+    lines.push("", "<b>📅 Prochaines interventions</b>");
+    for (const s of nextSteps.slice(0, 4)) {
+      const place = [s.postcode, s.city].filter(Boolean).join(" ").trim();
+      const dep = s.recommendedDepartureTime ? ` · départ ${s.recommendedDepartureTime}` : "";
+      const when = s.date ? `${s.date.split("-").reverse().join("/")} ${s.startTime || ""}`.trim() : (s.startTime || "");
+      lines.push(`• <b>${escapeHtml(s.title || "Intervention")}</b> — ${escapeHtml(when)}${place ? ` (${escapeHtml(place)})` : ""}${escapeHtml(dep)}`);
+    }
+    const first = nextSteps[0];
+    const { mapsUrl, wazeUrl } = buildNavUrls(first);
+    const navLinks = [];
+    if (mapsUrl) navLinks.push(`<a href="${escapeHtml(mapsUrl)}">Google Maps</a>`);
+    if (wazeUrl) navLinks.push(`<a href="${escapeHtml(wazeUrl)}">Waze</a>`);
+    if (navLinks.length) lines.push(`🧭 1re étape : ${navLinks.join(" · ")}`);
+  } else {
+    lines.push("", "📅 Aucune intervention acceptée à venir.");
+  }
+
+  if (warnings.length) {
+    lines.push("", `⚠️ <b>${warnings.length} alerte(s) planning</b>`);
+    for (const w of warnings.slice(0, 4)) {
+      lines.push(`• ${escapeHtml(w.title || "Étape")} : ${escapeHtml(w.message || "Conflit ou marge serrée")}`);
+    }
+  } else if (nextSteps.length) {
+    lines.push("", "✅ Aucun conflit d'horaire ni trajet serré détecté.");
+  }
+
+  if (opportunities.length) {
+    lines.push("", "<b>⭐ Meilleures opportunités (≥ 30 €)</b>");
+    for (const m of opportunities.slice(0, 3)) {
+      const rateStr = Number.isFinite(m.effectiveHourlyEUR) ? `${formatEuro(m.effectiveHourlyEUR)}/h` : "—";
+      const amtStr = Number.isFinite(m.amountEUR) ? formatEuro(m.amountEUR) : "—";
+      const star = m.trackingStatus === "a_suivre" ? "★ " : "";
+      lines.push(`• ${star}<b>${escapeHtml(m.title || "Mission")}</b> (${escapeHtml(m.postcode || "CP ?")}) — ${escapeHtml(amtStr)} · ${escapeHtml(rateStr)}`);
+    }
+  } else {
+    lines.push("", "ℹ️ Aucune opportunité admissible disponible pour le moment.");
+  }
+
+  return lines.join("\n");
+}
+
+export async function dispatchDailyDigest(digest, env = {}) {
+  const channels = getAlertChannelStatus(env);
+  if (!channels.telegram && !channels.webhook) {
+    return { sent: false, channel: "none", results: [], errors: ["Aucun canal Telegram ou Webhook configuré."] };
+  }
+
+  const results = [];
+  const usedChannels = [];
+  const errors = [];
+  const htmlMessage = formatTelegramDailyDigestMessage(digest);
+
+  if (channels.telegram) {
+    usedChannels.push("telegram");
+    const token = String(env.TELEGRAM_BOT_TOKEN).trim();
+    const chatId = String(env.TELEGRAM_CHAT_ID).trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALERT_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: htmlMessage,
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        })
+      });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        throw new Error(`Telegram HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`);
+      }
+      results.push({ channel: "telegram", ok: true });
+    } catch (err) {
+      const msg = (err && err.message) || "erreur Telegram";
+      errors.push(msg);
+      results.push({ channel: "telegram", ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (channels.webhook) {
+    usedChannels.push("webhook");
+    const webhookUrl = String(env.ALERT_WEBHOOK_URL).trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALERT_TIMEOUT_MS);
+    try {
+      const headers = { "content-type": "application/json", accept: "application/json" };
+      if (env.ALERT_WEBHOOK_SECRET) {
+        headers["x-missionradar-secret"] = String(env.ALERT_WEBHOOK_SECRET).trim();
+      }
+      const nextCount = Array.isArray(digest.nextSteps) ? digest.nextSteps.length : 0;
+      const warnCount = Array.isArray(digest.warnings) ? digest.warnings.length : 0;
+      const oppCount = Array.isArray(digest.topOpportunities) ? digest.topOpportunities.length : 0;
+      const plainSummary = `Résumé Mission Radar (${digest.dateLabel || "Aujourd'hui"}) : ${nextCount} intervention(s), ${warnCount} alerte(s), ${oppCount} opportunité(s).`;
+      const res = await fetch(webhookUrl, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          event: "daily_digest",
+          sentAt: new Date().toISOString(),
+          message: plainSummary,
+          text: plainSummary,
+          digest: {
+            dateLabel: digest.dateLabel || "Aujourd'hui",
+            nextStepsCount: nextCount,
+            warningsCount: warnCount,
+            opportunitiesCount: oppCount
+          }
+        })
+      });
+      if (!res.ok) throw new Error(`Webhook HTTP ${res.status}`);
+      results.push({ channel: "webhook", ok: true });
+    } catch (err) {
+      const msg = (err && err.message) || "erreur Webhook";
+      errors.push(msg);
+      results.push({ channel: "webhook", ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    sent: results.some((r) => r.ok),
+    channel: usedChannels.join("+") || "none",
+    results,
+    errors
+  };
 }
 
 export async function dispatchAlertNotification(alertItem, env = {}) {
@@ -243,7 +417,7 @@ export async function selectQualifyingMissionAlerts(
   scoredMissions,
   itinerary,
   costSettings = {},
-  { existingTaskIds = new Set(), alreadyNotifiedIds = new Set(), resolveCoords = null, routeLegFn = null } = {}
+  { existingTaskIds = new Set(), alreadyNotifiedIds = new Set(), ignoredTaskIds = new Set(), resolveCoords = null, routeLegFn = null } = {}
 ) {
   const alertsEnabled = costSettings.alertsEnabled !== false;
   if (!alertsEnabled) return [];
@@ -256,7 +430,8 @@ export async function selectQualifyingMissionAlerts(
   const unseen = [];
   for (const m of scoredMissions || []) {
     if (!m || !m.taskId) continue;
-    if (existingTaskIds.has(m.taskId) || alreadyNotifiedIds.has(m.taskId)) continue;
+    if (existingTaskIds.has(m.taskId) || alreadyNotifiedIds.has(m.taskId) || ignoredTaskIds.has(m.taskId)) continue;
+    if (m.trackingStatus === "ignoree") continue;
     if (m.excluded || !evaluateTaskAmountEligibility(m.amountEUR).eligible) continue;
     if (m.rankLabel === "Département non autorisé") continue;
     unseen.push(m);
