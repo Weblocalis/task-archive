@@ -1989,3 +1989,221 @@ test("field-ui: dashboard ships field home, conflict banners, impact modal, trac
     assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
   }
 });
+
+test("pwa: manifest, service worker, SVG and valid PNG icons are served from worker", async () => {
+  const env = makeInMemoryEnv("pwa-tok");
+
+  const manRes = await worker.fetch(new Request("https://local/manifest.webmanifest"), env);
+  assert.equal(manRes.status, 200);
+  assert.ok(manRes.headers.get("content-type").includes("manifest+json"));
+  const man = await manRes.json();
+  assert.equal(man.id, "/");
+  assert.equal(man.display, "standalone");
+  assert.ok(man.short_name.length <= 12);
+  assert.ok(man.icons.some((i) => i.sizes === "192x192" && i.purpose === "any"));
+  assert.ok(man.icons.some((i) => i.sizes === "512x512" && i.purpose === "any"));
+  assert.ok(man.icons.some((i) => i.sizes === "512x512" && i.purpose === "maskable"));
+
+  const swRes = await worker.fetch(new Request("https://local/sw.js"), env);
+  assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers.get("service-worker-allowed"), "/");
+  const swText = await swRes.text();
+  assert.ok(swText.includes("/api/missions"));
+  assert.ok(!swText.includes("/api/session"));
+
+  for (const iconPath of ["/apple-touch-icon.png", "/pwa-192x192.png", "/pwa-512x512.png", "/pwa-maskable-512x512.png"]) {
+    const res = await worker.fetch(new Request("https://local" + iconPath), env);
+    assert.equal(res.status, 200, iconPath);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    const buf = new Uint8Array(await res.arrayBuffer());
+    assert.deepEqual(Array.from(buf.slice(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10], `PNG magic invalid for ${iconPath}`);
+  }
+});
+
+test("mobile-session: HttpOnly cookie unlocks itinerary & alerts safely, enforces CSRF, logs out, and keeps /api/ingest Bearer-only", async () => {
+  const env = makeInMemoryEnv("sess-secret-123");
+
+  // Initially locked
+  const initStatus = await (await worker.fetch(new Request("https://local/api/session"), env)).json();
+  assert.equal(initStatus.unlocked, false);
+
+  // Wrong token refused
+  const badLogin = await worker.fetch(new Request("https://local/api/session", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: "wrong" })
+  }), env);
+  assert.equal(badLogin.status, 401);
+
+  // Valid token sets HttpOnly Secure SameSite=None Partitioned cookie
+  const goodLogin = await worker.fetch(new Request("https://local/api/session", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: "sess-secret-123" })
+  }), env);
+  assert.equal(goodLogin.status, 200);
+  const setCookie = goodLogin.headers.get("set-cookie") || "";
+  assert.ok(setCookie.includes("mr_session="));
+  assert.ok(setCookie.includes("HttpOnly"));
+  assert.ok(setCookie.includes("Secure"));
+  assert.ok(setCookie.includes("SameSite=None"));
+  assert.ok(setCookie.includes("Partitioned"));
+  const cookieHeader = setCookie.split(";")[0];
+
+  // Cookie unlocks /api/session and GET /api/itinerary
+  const unlockedStatus = await (await worker.fetch(new Request("https://local/api/session", { headers: { cookie: cookieHeader } }), env)).json();
+  assert.equal(unlockedStatus.unlocked, true);
+  assert.equal(unlockedStatus.method, "cookie");
+  const itinRes = await worker.fetch(new Request("https://local/api/itinerary", { headers: { cookie: cookieHeader } }), env);
+  assert.equal(itinRes.status, 200);
+
+  // Cookie mutation without X-Requested-With / matching Origin is blocked
+  const csrfBlocked = await worker.fetch(new Request("https://local/api/itinerary/recalculate", {
+    method: "POST",
+    headers: { cookie: cookieHeader, origin: "https://evil.example" }
+  }), env);
+  assert.equal(csrfBlocked.status, 401);
+
+  // Cookie mutation WITH X-Requested-With: MissionRadar is allowed
+  const csrfOk = await worker.fetch(new Request("https://local/api/itinerary/recalculate", {
+    method: "POST",
+    headers: { cookie: cookieHeader, "x-requested-with": "MissionRadar" }
+  }), env);
+  assert.equal(csrfOk.status, 200);
+
+  // /api/ingest stays strictly Bearer-only (rejects cookie)
+  const ingestCookie = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: { cookie: cookieHeader, "x-requested-with": "MissionRadar", "content-type": "application/json" },
+    body: JSON.stringify({ snapshot: true, missions: [] })
+  }), env);
+  assert.equal(ingestCookie.status, 401);
+
+  // Logout clears cookie
+  const logoutRes = await worker.fetch(new Request("https://local/api/session/logout", { method: "POST" }), env);
+  assert.equal(logoutRes.status, 200);
+  assert.ok((logoutRes.headers.get("set-cookie") || "").includes("Max-Age=0"));
+});
+
+test("monthly-goal: validates monthlyGoalEUR and /api/monthly-summary returns aggregates without PII", async () => {
+  const valid = validateSettings({ postcode: "45000", urssafRatePercent: 20, monthlyGoalEUR: 3000 });
+  assert.equal(valid.monthlyGoalEUR, 3000);
+  assert.throws(() => validateSettings({ postcode: "45000", monthlyGoalEUR: -10 }));
+
+  const env = makeInMemoryEnv("goal-tok");
+  const auth = { authorization: "Bearer goal-tok", "content-type": "application/json" };
+  await worker.fetch(new Request("https://local/api/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "45000", urssafRatePercent: 20, monthlyGoalEUR: 1000 })
+  }), env);
+
+  const monthKey = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit" }).format(new Date());
+  const dateInMonth = `${monthKey}-15`;
+  await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      title: "Client Secret Privé",
+      address: "12 Rue Secrète",
+      postcode: "45000",
+      city: "Orléans",
+      date: dateInMonth,
+      startTime: "10:00",
+      durationMinutes: 120,
+      amountEUR: 250,
+      status: "acceptée"
+    })
+  }), env);
+
+  const summaryRes = await worker.fetch(new Request("https://local/api/monthly-summary"), env);
+  assert.equal(summaryRes.status, 200);
+  const rawText = await summaryRes.text();
+  assert.ok(!rawText.includes("Client Secret Privé"), "must not leak intervention title");
+  assert.ok(!rawText.includes("12 Rue Secrète"), "must not leak client address");
+  const data = JSON.parse(rawText);
+  assert.equal(data.interventionCount, 1);
+  assert.equal(data.grossEUR, 250);
+  assert.equal(data.urssafEUR, 50);
+  assert.equal(data.netEUR, 200);
+  assert.equal(data.goalEUR, 1000);
+  assert.equal(data.progressPercent, 20);
+  assert.equal(data.remainingEUR, 800);
+});
+
+test("automation-status: reports health, cron schedule, run counts, and supports 15-min digest window", async () => {
+  const env = makeInMemoryEnv("auto-tok");
+  env.TELEGRAM_BOT_TOKEN = "bot-tok";
+  env.TELEGRAM_CHAT_ID = "123";
+
+  const emptyStatus = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+  assert.equal(emptyStatus.status, "pending");
+  assert.equal(emptyStatus.cronConfigured, true);
+  assert.equal(emptyStatus.cronSchedule, "*/15 * * * *");
+
+  await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
+    .bind("github-actions", 12, new Date().toISOString()).run();
+  const okStatus = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+  assert.equal(okStatus.status, "ok");
+  assert.equal(okStatus.totalRuns, 1);
+  assert.equal(okStatus.lastRun.mission_count, 12);
+
+  // Configure digest at 07:35; scheduled run at 07:45 Paris must catch it within the 15-min window
+  await worker.fetch(new Request("https://local/api/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "45000", alertDailyDigestEnabled: true, alertDailyDigestTime: "07:35" })
+  }), env);
+
+  const origFetch = globalThis.fetch;
+  let tgSent = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.telegram.org")) {
+      tgSent += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    // 2026-12-28 06:45 UTC = 07:45 Europe/Paris (CET = UTC+1)
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T06:45:00Z") }, env, ctx);
+    await Promise.all(pending);
+    assert.equal(tgSent, 1);
+
+    // Same day repeat inside window does NOT send twice
+    const pending2 = [];
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T06:46:00Z") }, env, { waitUntil: (p) => pending2.push(p) });
+    await Promise.all(pending2);
+    assert.equal(tgSent, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("pwa-and-goal-ui: dashboard includes PWA head tags, install button, offline banner, monthly goal card, automation panel, and valid JS", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+
+  assert.ok(DASHBOARD.includes('rel="manifest" href="/manifest.webmanifest"'));
+  assert.ok(DASHBOARD.includes('rel="apple-touch-icon" href="/apple-touch-icon.png"'));
+  assert.ok(DASHBOARD.includes("serviceWorker.register('/sw.js')"));
+  assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
+
+  for (const id of [
+    "pwaInstallBtn",
+    "iosInstallModal",
+    "offlineBanner",
+    "monthlyGoalCard",
+    "goalNetValue",
+    "goalProgressFill",
+    "cfg-monthlyGoalEUR",
+    "automationCard",
+    "automationHealthBadge"
+  ]) {
+    assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
+  }
+});
+

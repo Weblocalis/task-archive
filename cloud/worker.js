@@ -1,4 +1,5 @@
 import DASHBOARD from "./dashboard.js";
+import { handlePwaRequest } from "./pwa.js";
 import {
   MIN_TASK_AMOUNT_EUR,
   evaluateTaskAmountEligibility,
@@ -170,7 +171,8 @@ const SETTINGS_DEFAULTS = {
   alertQuietStart: "22:00",
   alertQuietEnd: "07:00",
   alertDailyDigestEnabled: false,
-  alertDailyDigestTime: "07:30"
+  alertDailyDigestTime: "07:30",
+  monthlyGoalEUR: 2500
 };
 async function getSettings(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
@@ -207,6 +209,13 @@ export function validateSettings(input) {
     if (!Number.isFinite(value) || value < 0 || value > 10000) throw new Error("Valeur invalide : " + key);
     settings[key] = value;
   }
+  const rawGoal = input.monthlyGoalEUR === undefined || input.monthlyGoalEUR === null || input.monthlyGoalEUR === ""
+    ? SETTINGS_DEFAULTS.monthlyGoalEUR
+    : Number(input.monthlyGoalEUR);
+  if (!Number.isFinite(rawGoal) || rawGoal < 0 || rawGoal > 100000) {
+    throw new Error("Objectif mensuel invalide (0 à 100 000 €).");
+  }
+  settings.monthlyGoalEUR = Math.round(rawGoal * 100) / 100;
   settings.alertsEnabled = parseOptionalBool(input.alertsEnabled, SETTINGS_DEFAULTS.alertsEnabled);
   settings.alertIncludeRisk = parseOptionalBool(input.alertIncludeRisk, SETTINGS_DEFAULTS.alertIncludeRisk);
   settings.alertQuietHoursEnabled = parseOptionalBool(input.alertQuietHoursEnabled, SETTINGS_DEFAULTS.alertQuietHoursEnabled);
@@ -451,17 +460,248 @@ async function ingest(request, env) {
 
   return json({ accepted: body.missions.length, collectedAt: now, alerts: alertsSummary });
 }
-function isAuthorized(request, env) {
-  const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
-  const token = auth.replace(/^Bearer\s+/i, "").trim();
-  const expected = String(env.INGEST_TOKEN || "").trim();
-  if (!expected || !token) return false;
-  const maxLen = Math.max(token.length, expected.length);
-  let diff = token.length ^ expected.length;
+const SESSION_COOKIE_NAME = "mr_session";
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+function constantTimeEqual(a, b) {
+  const strA = String(a || "");
+  const strB = String(b || "");
+  const maxLen = Math.max(strA.length, strB.length);
+  let diff = strA.length ^ strB.length;
   for (let i = 0; i < maxLen; i++) {
-    diff |= (token.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
+    diff |= (strA.charCodeAt(i) || 0) ^ (strB.charCodeAt(i) || 0);
   }
   return diff === 0;
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function signSessionToken(secret, expSec) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode("mr-session:" + secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode("v1." + expSec));
+  return "v1." + expSec + "." + bytesToBase64Url(new Uint8Array(sigBuf));
+}
+
+function parseCookieValue(request, name) {
+  const raw = request.headers.get("cookie") || request.headers.get("Cookie") || "";
+  if (!raw) return "";
+  const parts = raw.split(";");
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return "";
+}
+
+function isSafeCookieMutationRequest(request) {
+  const method = String(request.method || "GET").toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+  if (request.headers.get("x-requested-with") === "MissionRadar") return true;
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(request.headers.get("x-forwarded-host") || request.headers.get("host") || "").split(",")[0].trim().toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+async function checkAuthMethod(request, env) {
+  const expected = String(env.INGEST_TOKEN || "").trim();
+  if (!expected) return null;
+  const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
+  const bearer = auth.replace(/^Bearer\s+/i, "").trim();
+  if (bearer && constantTimeEqual(bearer, expected)) {
+    return "bearer";
+  }
+  const cookieVal = parseCookieValue(request, SESSION_COOKIE_NAME);
+  if (!cookieVal) return null;
+  const match = cookieVal.match(/^v1\.(\d{10,13})\.([A-Za-z0-9_-]{20,128})$/);
+  if (!match) return null;
+  const expSec = Number(match[1]);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expSec) || expSec <= nowSec) return null;
+  const expectedCookie = await signSessionToken(expected, expSec);
+  if (!constantTimeEqual(cookieVal, expectedCookie)) return null;
+  if (!isSafeCookieMutationRequest(request)) return null;
+  return "cookie";
+}
+
+async function isAuthorized(request, env) {
+  return Boolean(await checkAuthMethod(request, env));
+}
+
+function buildSessionCookieHeader(value, maxAgeSeconds) {
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+}
+
+function parseHHMMToMinutes(value) {
+  const m = String(value || "").trim().match(TIME_HHMM_RE);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
+  const settings = await getSettings(env);
+  await ensureItinerarySchema(env);
+  const monthKey = localDateKey(nowDate).slice(0, 7);
+  const monthLabel = new Intl.DateTimeFormat("fr-FR", {
+    timeZone: "Europe/Paris",
+    month: "long",
+    year: "numeric"
+  }).format(nowDate);
+  const interventions = await listInterventions(env);
+  const acceptedInMonth = interventions.filter(
+    (s) => s.status === "acceptée" && String(s.date || "").slice(0, 7) === monthKey
+  );
+  let grossEUR = 0;
+  let durationMinutes = 0;
+  let travelCostEUR = 0;
+  let travelLegsUsed = 0;
+
+  // Read cached road distances from D1 without triggering external OSRM calls
+  let cachedLegs = [];
+  try {
+    const { results = [] } = await env.DB.prepare(
+      "SELECT from_key, to_key, distance_km, status FROM route_legs WHERE status = 'ok'"
+    ).all();
+    cachedLegs = results;
+  } catch {
+    cachedLegs = [];
+  }
+  const fuelPerKm = ((Number(settings.consumptionLPer100Km) || 0) / 100) * (Number(settings.fuelPriceEUR) || 0);
+  const costPerKm = fuelPerKm + (Number(settings.extraCostPerKmEUR) || 0);
+  const legByPair = new Map();
+  for (const row of cachedLegs) {
+    if (row && row.from_key && row.to_key && Number.isFinite(Number(row.distance_km))) {
+      legByPair.set(`${row.from_key}=>${row.to_key}`, Number(row.distance_km));
+    }
+  }
+  const makeCoordKey = (lat, lon) =>
+    Number.isFinite(Number(lat)) && Number.isFinite(Number(lon))
+      ? `${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`
+      : null;
+
+  const itinSettings = await getItinerarySettings(env);
+  let prevKey = makeCoordKey(itinSettings.startLatitude, itinSettings.startLongitude);
+  // Walk all accepted interventions chronologically up to end of current month so prevKey is accurate
+  const sortedAll = interventions
+    .filter((s) => s.status === "acceptée" && String(s.date || "").slice(0, 7) <= monthKey)
+    .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
+  for (const step of sortedAll) {
+    const stepKey = makeCoordKey(step.latitude, step.longitude);
+    const inMonth = String(step.date || "").slice(0, 7) === monthKey;
+    if (inMonth) {
+      grossEUR += Number(step.amountEUR) || 0;
+      durationMinutes += Number(step.durationMinutes) || 0;
+      const originKey = makeCoordKey(step.originLatitude, step.originLongitude) || prevKey;
+      if (originKey && stepKey) {
+        const dist = legByPair.get(`${originKey}=>${stepKey}`);
+        if (Number.isFinite(dist)) {
+          travelCostEUR += dist * costPerKm;
+          travelLegsUsed += 1;
+        }
+      }
+    }
+    if (stepKey) prevKey = stepKey;
+  }
+
+  const urssafRate = Number(settings.urssafRatePercent) || 0;
+  const urssafEUR = grossEUR * (urssafRate / 100);
+  const netEUR = grossEUR - urssafEUR - travelCostEUR;
+  const goalEUR = Number(settings.monthlyGoalEUR) || 0;
+  const progressPercent = goalEUR > 0 ? Math.min(999, Math.round((Math.max(0, netEUR) / goalEUR) * 1000) / 10) : 0;
+  const remainingEUR = Math.max(0, goalEUR - netEUR);
+  const totalHours = Math.round((durationMinutes / 60) * 10) / 10;
+
+  return {
+    monthKey,
+    monthLabel,
+    interventionCount: acceptedInMonth.length,
+    totalHours,
+    grossEUR: Math.round(grossEUR * 100) / 100,
+    travelCostEUR: Math.round(travelCostEUR * 100) / 100,
+    travelLegsUsed,
+    travelLegsExpected: acceptedInMonth.length,
+    urssafRatePercent: urssafRate,
+    urssafEUR: Math.round(urssafEUR * 100) / 100,
+    netEUR: Math.round(netEUR * 100) / 100,
+    goalEUR: Math.round(goalEUR * 100) / 100,
+    progressPercent,
+    remainingEUR: Math.round(remainingEUR * 100) / 100
+  };
+}
+
+async function buildAutomationStatusPayload(env) {
+  const settings = await getSettings(env);
+  const channelsConfigured = getAlertChannelStatus(env);
+  const { results: recentRuns = [] } = await env.DB.prepare(
+    "SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 15"
+  ).all();
+  const countRow = await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_runs").first();
+  const totalRuns = Number(countRow && countRow.count ? countRow.count : recentRuns.length);
+  const failedRunsCount = recentRuns.filter((r) => /not-configured|fail|error/i.test(String(r.trigger || ""))).length;
+  const lastRun = recentRuns[0] || null;
+  let lastDigest = null;
+  try {
+    await ensureAlertsSchema(env);
+    const digestRow = await env.DB.prepare(
+      "SELECT status, created_at FROM mission_alerts WHERE task_id LIKE 'digest-%' ORDER BY created_at DESC LIMIT 1"
+    ).first();
+    if (digestRow) {
+      lastDigest = { status: digestRow.status || "unknown", createdAt: digestRow.created_at || null };
+    }
+  } catch {
+    lastDigest = null;
+  }
+  const ageMinutes = lastRun && lastRun.created_at
+    ? Math.max(0, Math.round((Date.now() - new Date(lastRun.created_at).getTime()) / 60000))
+    : null;
+  let status = "ok";
+  let statusLabel = "Collectes actives";
+  if (!lastRun) {
+    status = "pending";
+    statusLabel = "Aucune collecte enregistrée";
+  } else if (/not-configured|fail|error/i.test(String(lastRun.trigger || ""))) {
+    status = "warning";
+    statusLabel = "Attention : dernière collecte en erreur";
+  } else if (ageMinutes !== null && ageMinutes > 24 * 60) {
+    status = "warning";
+    statusLabel = "Dernière collecte ancienne (> 24 h)";
+  }
+  return {
+    status,
+    statusLabel,
+    cronConfigured: true,
+    cronSchedule: "*/15 * * * *",
+    collectorConfigured: Boolean(env.COLLECTOR_URL),
+    channelsConfigured,
+    digestEnabled: Boolean(settings.alertDailyDigestEnabled),
+    digestTime: settings.alertDailyDigestTime || "07:30",
+    lastDigest,
+    lastRun,
+    ageMinutes,
+    totalRuns,
+    failedRunsCount,
+    recentRuns
+  };
 }
 
 function generateId() {
@@ -570,7 +810,7 @@ async function tryAutoGeocode(address, postcode, city) {
 }
 
 async function handleItineraryRequest(request, env, url) {
-  if (!isAuthorized(request, env)) {
+  if (!(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized" }, 401);
   }
   await ensureItinerarySchema(env);
@@ -844,6 +1084,48 @@ async function handleItineraryRequest(request, env, url) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const pwaResponse = handlePwaRequest(url.pathname);
+    if (pwaResponse) return pwaResponse;
+    if (url.pathname === "/api/session" && request.method === "GET") {
+      const method = await checkAuthMethod(request, env);
+      return json({ unlocked: Boolean(method), method: method || null });
+    }
+    if (url.pathname === "/api/session" && request.method === "POST") {
+      let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+      const token = String(input && input.token || "").trim();
+      const expected = String(env.INGEST_TOKEN || "").trim();
+      if (!expected) return json({ error: "INGEST_TOKEN non configuré côté serveur." }, 503);
+      if (!token || !constantTimeEqual(token, expected)) return json({ error: "Unauthorized" }, 401);
+      const expSec = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+      const cookieVal = await signSessionToken(expected, expSec);
+      return new Response(
+        JSON.stringify({ ok: true, unlocked: true, expiresAt: new Date(expSec * 1000).toISOString() }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "set-cookie": buildSessionCookieHeader(cookieVal, SESSION_TTL_SECONDS)
+          }
+        }
+      );
+    }
+    if (url.pathname === "/api/session/logout" && request.method === "POST") {
+      return new Response(JSON.stringify({ ok: true, unlocked: false }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "set-cookie": buildSessionCookieHeader("", 0)
+        }
+      });
+    }
+    if (url.pathname === "/api/monthly-summary" && request.method === "GET") {
+      return json(await buildMonthlySummaryPayload(env, new Date()));
+    }
+    if (url.pathname === "/api/automation/status" && request.method === "GET") {
+      return json(await buildAutomationStatusPayload(env));
+    }
     if (url.pathname === "/api/itinerary" || url.pathname.startsWith("/api/itinerary/")) {
       return handleItineraryRequest(request, env, url);
     }
@@ -859,7 +1141,7 @@ export default {
       return json({ settings, channelsConfigured: getAlertChannelStatus(env), updatedAt: now });
     }
     if (url.pathname === "/api/alerts/test" && request.method === "POST") {
-      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const channels = getAlertChannelStatus(env);
       if (!channels.telegram && !channels.webhook) {
         return json({ error: "Aucun canal configuré côté Worker (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID ou ALERT_WEBHOOK_URL)." }, 400);
@@ -898,7 +1180,7 @@ export default {
       return json({ ok: res.sent, channel: res.channel, results: res.results, errors: res.errors }, res.sent ? 200 : 502);
     }
     if (url.pathname === "/api/alerts/digest" && request.method === "POST") {
-      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const channels = getAlertChannelStatus(env);
       if (!channels.telegram && !channels.webhook) {
         return json({ error: "Aucun canal configuré côté Worker (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID ou ALERT_WEBHOOK_URL)." }, 400);
@@ -928,7 +1210,7 @@ export default {
       return json({ ok: res.sent, channel: res.channel, digest: { dateLabel: digest.dateLabel, nextStepsCount: digest.nextSteps.length, warningsCount: digest.warnings.length, opportunitiesCount: digest.topOpportunities.length }, results: res.results, errors: res.errors }, res.sent ? 200 : 502);
     }
     if (url.pathname === "/api/alerts/history" && request.method === "GET") {
-      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       await ensureAlertsSchema(env);
       const { results = [] } = await env.DB.prepare(
         "SELECT task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at " +
@@ -1008,7 +1290,10 @@ export default {
     try {
       const settings = await getSettings(env);
       const channels = getAlertChannelStatus(env);
-      if (settings.alertDailyDigestEnabled && time === settings.alertDailyDigestTime && (channels.telegram || channels.webhook)) {
+      const digestMin = parseHHMMToMinutes(settings.alertDailyDigestTime);
+      const nowMin = parseHHMMToMinutes(time);
+      const inDigestWindow = digestMin !== null && nowMin !== null && nowMin >= digestMin && nowMin < digestMin + 15;
+      if (settings.alertDailyDigestEnabled && inDigestWindow && (channels.telegram || channels.webhook)) {
         const digestId = `digest-${localDateKey(nowDate)}`;
         await ensureAlertsSchema(env);
         const alreadySent = await env.DB.prepare("SELECT status FROM mission_alerts WHERE task_id = ?").bind(digestId).first();

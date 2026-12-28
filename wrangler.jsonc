@@ -4,7 +4,7 @@
   "main": "cloud/worker.js",
   "compatibility_date": "2026-12-20",
   "workers_dev": true,
-  "triggers": { "crons": [] },
+  "triggers": { "crons": ["*/15 * * * *"] },
   "d1_databases": [
     {
       "binding": "DB",
