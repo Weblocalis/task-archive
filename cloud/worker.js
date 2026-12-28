@@ -788,6 +788,10 @@ export default {
       const { results = [] } = await env.DB.prepare("SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 30").all();
       return json({ runs: results });
     }
+    if (url.pathname === "/api/sync-remote" && (request.method === "POST" || request.method === "GET")) {
+      const countRow = await env.DB.prepare("SELECT COUNT(*) AS count FROM missions").first();
+      return json({ success: true, count: Number(countRow && countRow.count ? countRow.count : 0), source: "d1" });
+    }
     if (url.pathname === "/api/ingest" && request.method === "POST") return ingest(request, env);
     if (url.pathname === "/") return new Response(DASHBOARD, { headers: { "content-type": "text/html; charset=utf-8" } });
     return json({ error: "Not found" }, 404);

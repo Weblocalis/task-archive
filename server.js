@@ -99,7 +99,7 @@ class D1Database {
 
 const env = {
   DB: new D1Database(sqliteDb),
-  INGEST_TOKEN: process.env.INGEST_TOKEN || "ingesttokenworker",
+  INGEST_TOKEN: process.env.INGEST_TOKEN || "",
   HOME_POSTCODE: process.env.HOME_POSTCODE || "45000",
   COLLECTION_SLOTS: process.env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00",
   COLLECTOR_URL: process.env.COLLECTOR_URL || ""
@@ -139,67 +139,69 @@ async function syncWithRemoteWorker() {
       }
     }
 
-    // Sync validated itinerary interventions
-    const itinRes = await fetch(`${REMOTE_WORKER_URL}/api/itinerary`, {
-      headers: { authorization: `Bearer ${env.INGEST_TOKEN}` }
-    });
+    // Sync validated itinerary interventions when INGEST_TOKEN is configured
     let itinCount = 0;
-    if (itinRes.ok) {
-      const itinData = await itinRes.json();
-      if (Array.isArray(itinData.steps) && itinData.steps.length > 0) {
-        sqliteDb.exec("DELETE FROM planned_interventions");
-        const stmt = sqliteDb.prepare(`
-          INSERT INTO planned_interventions (
-            id, task_ref, title, address, postcode, city, latitude, longitude, geocode_verified,
-            intervention_date, start_time, duration_minutes, amount_eur, notes, status,
-            origin_address, origin_postcode, origin_city, origin_latitude, origin_longitude, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const s of itinData.steps) {
-          stmt.run(
-            s.id,
-            s.taskRef || null,
-            s.title || "Sans titre",
-            s.address || null,
-            s.postcode || null,
-            s.city || null,
-            s.latitude ?? null,
-            s.longitude ?? null,
-            s.geocodeVerified ? 1 : 0,
-            s.date,
-            s.startTime,
-            s.durationMinutes || 60,
-            s.amountEUR || 0,
-            s.notes || null,
-            s.status || "acceptée",
-            s.originAddress || null,
-            s.originPostcode || null,
-            s.originCity || null,
-            s.originLatitude ?? null,
-            s.originLongitude ?? null,
-            s.createdAt || new Date().toISOString(),
-            s.updatedAt || new Date().toISOString()
+    if (env.INGEST_TOKEN) {
+      const itinRes = await fetch(`${REMOTE_WORKER_URL}/api/itinerary`, {
+        headers: { authorization: `Bearer ${env.INGEST_TOKEN}` }
+      });
+      if (itinRes.ok) {
+        const itinData = await itinRes.json();
+        if (Array.isArray(itinData.steps) && itinData.steps.length > 0) {
+          sqliteDb.exec("DELETE FROM planned_interventions");
+          const stmt = sqliteDb.prepare(`
+            INSERT INTO planned_interventions (
+              id, task_ref, title, address, postcode, city, latitude, longitude, geocode_verified,
+              intervention_date, start_time, duration_minutes, amount_eur, notes, status,
+              origin_address, origin_postcode, origin_city, origin_latitude, origin_longitude, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const s of itinData.steps) {
+            stmt.run(
+              s.id,
+              s.taskRef || null,
+              s.title || "Sans titre",
+              s.address || null,
+              s.postcode || null,
+              s.city || null,
+              s.latitude ?? null,
+              s.longitude ?? null,
+              s.geocodeVerified ? 1 : 0,
+              s.date,
+              s.startTime,
+              s.durationMinutes || 60,
+              s.amountEUR || 0,
+              s.notes || null,
+              s.status || "acceptée",
+              s.originAddress || null,
+              s.originPostcode || null,
+              s.originCity || null,
+              s.originLatitude ?? null,
+              s.originLongitude ?? null,
+              s.createdAt || new Date().toISOString(),
+              s.updatedAt || new Date().toISOString()
+            );
+          }
+          itinCount = itinData.steps.length;
+        }
+        if (itinData.settings) {
+          sqliteDb.prepare(`
+            INSERT OR REPLACE INTO itinerary_settings (id, start_address, start_postcode, start_city, start_latitude, start_longitude, safety_margin_minutes, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            itinData.settings.startAddress || null,
+            itinData.settings.startPostcode || null,
+            itinData.settings.startCity || null,
+            itinData.settings.startLatitude ?? null,
+            itinData.settings.startLongitude ?? null,
+            itinData.settings.safetyMarginMinutes || 20,
+            new Date().toISOString()
           );
         }
-        itinCount = itinData.steps.length;
-      }
-      if (itinData.settings) {
-        sqliteDb.prepare(`
-          INSERT OR REPLACE INTO itinerary_settings (id, start_address, start_postcode, start_city, start_latitude, start_longitude, safety_margin_minutes, updated_at)
-          VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          itinData.settings.startAddress || null,
-          itinData.settings.startPostcode || null,
-          itinData.settings.startCity || null,
-          itinData.settings.startLatitude ?? null,
-          itinData.settings.startLongitude ?? null,
-          itinData.settings.safetyMarginMinutes || 20,
-          new Date().toISOString()
-        );
       }
     }
 
-    return { success: true, count: data.missions?.length || 0, itineraryCount: itinCount };
+    return { success: true, count: data.missions?.length || 0, itineraryCount: itinCount, source: "remote" };
   } catch (err) {
     console.warn("[Remote Sync] Failed:", err.message);
     return { success: false, error: err.message };
@@ -250,14 +252,6 @@ const server = http.createServer(async (req, res) => {
       body: bodyBuffer && bodyBuffer.length > 0 ? bodyBuffer : null,
       duplex: "half"
     });
-
-    if (url.pathname.startsWith("/api/itinerary")) {
-      console.log("[Auth Debug]", {
-        reqAuth: req.headers.authorization,
-        webAuth: webRequest.headers.get("authorization"),
-        envToken: env.INGEST_TOKEN
-      });
-    }
 
     const webResponse = await worker.fetch(webRequest, env);
 
