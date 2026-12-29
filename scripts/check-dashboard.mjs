@@ -26,10 +26,29 @@ try {
     for (const tab of ['Itinerary', 'Settings', 'Import', 'Missions']) {
       const button = nav.locator('[data-tab="tab' + tab + '"]');
       await button.click();
+      if (tab === 'Settings') {
+        for (const summary of await page.locator('#tabSettings summary').all()) {
+          await summary.click();
+          assert.ok(await summary.evaluate(el => {
+            const panel = el.parentElement;
+            return panel.open && panel.scrollWidth <= panel.clientWidth;
+          }), await summary.innerText() + ' ' + width);
+          await summary.click();
+        }
+      }
       assert.equal(await button.getAttribute('aria-current'), 'page');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), tab + ' ' + width);
     }
     assert.equal(await page.locator('#mobileCards').isVisible(), width < 960);
+    await nav.locator('[data-tab="tabImport"]').click();
+    await page.getByText('Configurer les alertes', { exact: true }).click();
+    assert.ok(await page.locator('#cfg-alertsEnabled').isVisible());
+    await page.locator('#settingsAlertsDetails summary').click();
+    await nav.locator('[data-tab="tabMissions"]').click();
+    await page.getByText('Modifier l’objectif', { exact: true }).click();
+    assert.ok(await page.locator('#cfg-monthlyGoalEUR').isVisible());
+    await page.locator('#settingsGoalDetails summary').click();
+    await nav.locator('[data-tab="tabMissions"]').click();
     await page.locator('#jumpToMissions').click();
     assert.ok(await page.locator('#missionTools').evaluate(el => el === document.activeElement));
     await page.locator('#fieldNextCard button').click();
