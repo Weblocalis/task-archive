@@ -1,3 +1,4 @@
+import { readTaskPayment } from "../src/task-payment.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createSign } from "node:crypto";
@@ -2838,3 +2839,36 @@ test("oidc-hardening: strips x5c/x5t JWK fields, refreshes JWKS on unknown kid, 
 
 
 
+
+test("primes : le montant inclus est lu une seule fois, même dans une fiche MHT sans espaces entre les balises", () => {
+  const page = "Portail des TasksTask n°1312939 à VendéeTypeIKEADurée0:38PaiementTarifs indicatifs.€46.70";
+  const detail = readTaskPayment(page + " *\u00a0comprend une prime de 21.00€ Demander cette Task IMPORTANT La prime de €21", true);
+  assert.deepEqual(detail, { taskId: "1312939", amountEUR: 46.7, bonusEUR: 21 });
+  assert.equal(readTaskPayment("La prime de €21,50").bonusEUR, 21.5);
+  assert.equal(readTaskPayment(page, true).bonusEUR, null);
+  assert.equal(readTaskPayment(page + " Demander cette Task", true).bonusEUR, 0);
+  assert.equal(readTaskPayment(page + " prime de montant inconnu Demander la Task", true).bonusEUR, null);
+});
+
+test("primes : une fiche met à jour uniquement la mission correspondante à paiement inchangé", async () => {
+  const env = makeInMemoryEnv();
+  const headers = makeUserHeaders({ "content-type": "application/json" });
+  const api = (path, body) => worker.fetch(new Request("https://local/api/" + path,
+    body ? { headers, method: "POST", body: JSON.stringify(body) } : { headers }), env);
+  const mission = { taskId: "1312939", amountEUR: 46.7 };
+  const other = { taskId: "1313523", amountEUR: 60, bonusEUR: 12 };
+  assert.equal((await api("ingest", { snapshot: true, missions: [mission, other] })).status, 200);
+  const patch = item => api("missions/bonuses", { missions: [item] });
+  assert.equal((await patch({ ...mission, bonusEUR: 55 })).status, 400);
+  assert.equal((await (await patch({ ...mission, amountEUR: 44, bonusEUR: 20 })).json()).accepted, 0);
+  assert.equal((await (await patch({ ...mission, bonusEUR: 21 })).json()).accepted, 1);
+  assert.equal((await api("recalculate", {})).status, 200);
+  const { missions } = await (await api("missions")).json();
+  assert.equal(missions.length, 2);
+  assert.equal(missions.find(m => m.taskId === other.taskId).bonusEUR, 12);
+  const current = missions.find(m => m.taskId === mission.taskId);
+  assert.equal(current.bonusEUR, 21);
+  assert.equal(current.amountEUR, 46.7);
+  const { evaluations } = await (await api("itinerary/evaluate", {})).json();
+  assert.equal(evaluations.find(m => m.taskId === mission.taskId).bonusEUR, 21);
+});

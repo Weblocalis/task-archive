@@ -1,3 +1,4 @@
+import { readTaskPayment, validBonus } from "./task-payment.js";
 import { chromium } from "playwright";
 import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -680,6 +681,10 @@ export async function collectPortalMissions(config, options = {}) {
       throw new Error(msg);
     }
 
+    for (const mission of missions) {
+      mission.bonusEUR = readTaskPayment(mission.rawText).bonusEUR;
+      if (!validBonus(mission)) mission.bonusEUR = null;
+    }
     let taskArchivesCreated = 0;
     let skippedBelowMinCount = 0;
     if (!missions.length && boardReady) {
@@ -696,6 +701,10 @@ export async function collectPortalMissions(config, options = {}) {
           await page.goto(mission.url, { waitUntil: "domcontentloaded", timeout: 60000 });
           try { await page.waitForLoadState("networkidle", { timeout: 12000 }); } catch {}
           await page.waitForTimeout(800);
+          const payment = readTaskPayment(await page.locator("body").innerText(), true);
+          if (payment.taskId === mission.taskId && payment.amountEUR === mission.amountEUR && validBonus(payment)) {
+            mission.bonusEUR = payment.bonusEUR;
+          }
           const target = path.join(ARCHIVES_PATH, `task-${safeFilename(mission.taskId)}.mht`);
           await captureMhtml(context, page, target);
           taskArchivesCreated += 1;

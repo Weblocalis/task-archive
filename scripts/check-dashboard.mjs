@@ -63,6 +63,26 @@ try {
     await page.locator('#itinFormCloseBtn').click();
   }
 
+  // Check a standalone detail archive without sending it as a board snapshot.
+  await page.evaluate(() => switchTab('tabImport'));
+  const detail = [
+    'Content-Type: multipart/related; boundary="task-sample"', '',
+    '--task-sample', 'Content-Type: text/html', '',
+    '<div>Task n°1312939 à Vendée</div><span>Paiement</span><b>€46.70</b>',
+    '<span>*&nbsp;comprend une prime de </span><b>21.00</b><span> €</span>',
+    '<div>IMPORTANT La prime de €21</div>', '--task-sample--'
+  ].join('\r\n');
+  await page.locator('#mhtFileInput').setInputFiles({
+    name: 'task.mht', mimeType: 'message/rfc822', buffer: Buffer.from(detail)
+  });
+  await page.locator('#mhtPreview .has-bonus').waitFor();
+  const imported = JSON.parse(await page.locator('#missionJson').inputValue());
+  assert.equal(imported.snapshot, false);
+  assert.equal(imported.trigger, 'task-bonuses');
+  assert.equal(imported.missions[0].bonusEUR, 21);
+  assert.equal(imported.missions[0].amountEUR, 46.7);
+  assert.match(await page.locator('#mhtPreview').innerText(), /25,70/);
+
   // Simulate an authenticated session and a planning change during analysis.
   page.setDefaultTimeout(5000);
   const taskPage = 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/task_page?distance=0&location_given=false&taskid=';

@@ -1,3 +1,4 @@
+import { validBonus } from "../src/task-payment.js";
 import DASHBOARD from "./dashboard.js";
 import { handlePwaRequest } from "./pwa.js";
 import {
@@ -91,7 +92,7 @@ function localDateLabel(date) {
   }).format(date);
 }
 
-const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","oneWayKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTollsEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
+const allowedFields = ["taskId","title","url","scheduledAt","durationHours","amountEUR","bonusEUR","postcode","classicOriginPostcode","distanceKm","roundTripKm","oneWayKm","estimatedTravelHours","estimatedFuelCostEUR","estimatedTollsEUR","estimatedTravelCostEUR","estimatedUrssafEUR","netEUR","effectiveHourlyEUR","score","rankLabel","excluded","missingFields","exclusionReason","rawText"];
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 function localTime(date) { return new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date); }
 const GEO_TIMEOUT_MS = 4000;
@@ -407,6 +408,9 @@ async function ingestMissionsPayload(body, env) {
   const { results: existingRows = [] } = await env.DB.prepare("SELECT task_id FROM missions").all();
   const existingTaskIds = new Set(existingRows.map((r) => r.task_id).filter(Boolean));
 
+  for (const mission of body.missions) {
+    if (!validBonus(mission)) mission.bonusEUR = null;
+  }
   const scoredMissions = await mapWithConcurrency(body.missions, GEO_CONCURRENCY, (m) => cloudScore(m, env, postcodeCache, settings));
   const statements = scoredMissions.map((m) => {
     if (!m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128) return null;
@@ -1547,6 +1551,21 @@ export default {
         "FROM mission_alerts ORDER BY created_at DESC LIMIT 30"
       ).all();
       return json({ alerts: results, channelsConfigured: getAlertChannelStatus(env) });
+    }
+    if (url.pathname === "/api/missions/bonuses" && request.method === "POST") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
+      const body = await request.json().catch(() => null);
+      const items = body?.missions;
+      if (!Array.isArray(items) || !items.length || items.length > 200 ||
+          items.some(m => !m || !/^[0-9]+$/.test(m.taskId) || !validBonus(m))) {
+        return json({ error: "Fiche ou montant de prime invalide." }, 400);
+      }
+      // A single task page is never a full board snapshot. Ignore stale payments.
+      const updates = items.map(m => env.DB.prepare(
+        "UPDATE missions SET payload = json_set(payload, '$.bonusEUR', ?) WHERE task_id = ? AND json_extract(payload, '$.amountEUR') = ?"
+      ).bind(m.bonusEUR, m.taskId, m.amountEUR));
+      const results = await env.DB.batch(updates);
+      return json({ accepted: results.reduce((sum, r) => sum + r.meta.changes, 0) });
     }
     if (url.pathname === "/api/recalculate" && request.method === "POST") {
       if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);

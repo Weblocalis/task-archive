@@ -254,6 +254,7 @@ export function formatTelegramAlertMessage(alertItem) {
     `<b>${escapeHtml(m.title || "Mission TaskRabbit")}</b>${m.postcode ? ` (${escapeHtml(m.postcode)})` : ""}`,
     `🗓 ${escapeHtml(when + durLabel)}`,
     `💶 Brut : <b>${formatEuro(ev.amountEUR)}</b> · Net marginal : <b>${formatEuro(ev.marginalNetEUR)}</b> · Taux marginal : <b>${formatEuro(ev.marginalHourlyEUR)}/h</b>`,
+    ev.bonusEUR > 0 ? `Prime incluse : <b>${formatEuro(ev.bonusEUR)}</b> (versée séparément)` : "",
     `🛣 Détour : <b>${escapeHtml(detourStr)}</b>${escapeHtml(originHint)}${ev.routingEstimated ? " (estimation Haversine)" : ""}`,
     classicInfo,
     ev.reason ? `ℹ️ ${escapeHtml(ev.reason)}` : ""

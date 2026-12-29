@@ -1161,6 +1161,7 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
     const excludedLabel = `Exclue (< ${MIN_TASK_AMOUNT_EUR} €)`;
     return {
       taskId: candidate.taskId || null,
+      bonusEUR: candidate.bonusEUR ?? null,
       title: candidate.title || "Mission",
       url: candidate.url || "",
       postcode: candidate.postcode || "",
@@ -1207,6 +1208,7 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
     if (!hasCoords) missing.push("coordonnées GPS");
     return {
       taskId: candidate.taskId || null,
+      bonusEUR: candidate.bonusEUR ?? null,
       title: candidate.title || "Mission",
       url: candidate.url || "",
       postcode: candidate.postcode || "",
@@ -1275,6 +1277,7 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   if ((prevOrigin && !legIn) || (nextDest && !legOut) || (prevOrigin && nextDest && !directLeg)) {
     return {
       taskId: candidate.taskId || null,
+      bonusEUR: candidate.bonusEUR ?? null,
       title: candidate.title || "Mission",
       url: candidate.url || "",
       postcode: candidate.postcode || "",
@@ -1412,6 +1415,7 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
 
   return {
     taskId: candidate.taskId || null,
+    bonusEUR: candidate.bonusEUR ?? null,
     title: candidate.title || "Mission",
     url: candidate.url || "",
     postcode: candidate.postcode || "",
