@@ -65,6 +65,8 @@ try {
 
   // Simulate an authenticated session and a planning change during analysis.
   page.setDefaultTimeout(5000);
+  const taskPage = 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/task_page?distance=0&location_given=false&taskid=';
+  const ids = ['1312614', '1312939', '1313523'];
   let requests = 0;
   let release;
   const pending = new Promise(resolve => { release = resolve; });
@@ -72,7 +74,12 @@ try {
     const n = ++requests;
     if (n === 1) await pending;
     if (n === 3) return route.fulfill({ status: 503, json: { error: 'Indisponible' } });
-    await route.fulfill({ json: { evaluations: [{ title: 'Mission ' + n, taskId: '1' }] } });
+    await route.fulfill({ json: { evaluations: [
+      { title: 'Mission ' + n, taskId: ids[0] },
+      { title: 'Mission B', taskId: Number(ids[1]) },
+      { title: 'Mission C', url: taskPage + ids[2] },
+      { title: 'Sans référence', url: 'https://example.org/task?taskid=42' }
+    ] } });
   });
   await page.evaluate(() => {
     sessionUnlocked = true;
@@ -95,6 +102,12 @@ try {
   await page.locator('#itinEvalBtn').click();
   await page.locator('#itinEvalList').getByText('Mission 4', { exact: true }).waitFor();
   assert.equal(requests, 4);
+  await page.setViewportSize({ width: 320, height: 740 });
+  const links = page.locator('#itinEvalList').getByRole('link', { name: 'Demander la Task' });
+  assert.deepEqual(await links.evaluateAll(items => items.map(a => a.href)), ids.map(id => taskPage + id));
+  assert.ok(await links.evaluateAll(items => items.every(a => a.scrollWidth <= a.clientWidth)));
+  await page.evaluate(taskId => renderImpactModalContent({ taskId, title: 'Mission' }, {}), ids[0]);
+  assert.equal(await page.locator('#impactModalBody .task-request a').getAttribute('href'), taskPage + ids[0]);
 } finally {
   await browser.close();
 }
