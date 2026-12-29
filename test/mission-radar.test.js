@@ -2808,7 +2808,7 @@ test("oidc-hardening: strips x5c/x5t JWK fields, refreshes JWKS on unknown kid, 
     ensureTestJwksSeeded();
   }
 
-  // 4. Accepts customized GitHub OIDC sub formats when payload.repository matches, rejects mismatched repo: sub
+  // 4. Accepts customized GitHub OIDC sub formats when payload.repository matches, rejects mismatched owner or empty sub
   const customSubToken = makeTestGitHubOidcJwt({
     aud: "https://task-archive.weblocalis.workers.dev",
     sub: "job_workflow_ref:Weblocalis/task-archive/.github/workflows/mission-radar-collector.yml@refs/heads/main",
@@ -2821,17 +2821,18 @@ test("oidc-hardening: strips x5c/x5t JWK fields, refreshes JWKS on unknown kid, 
   });
   assert.equal(customSubRes.ok, true);
 
-  const badSubToken = makeTestGitHubOidcJwt({
+  const badOwnerToken = makeTestGitHubOidcJwt({
     aud: "https://task-archive.weblocalis.workers.dev",
-    sub: "repo:evil/fork:ref:refs/heads/main",
-    repository: "Weblocalis/task-archive"
+    sub: "repo:Weblocalis/task-archive:ref:refs/heads/main",
+    repository: "Weblocalis/task-archive",
+    repository_owner: "evil"
   });
-  const badSubRes = await verifyGitHubOidcTokenDetailed(badSubToken, {
+  const badOwnerRes = await verifyGitHubOidcTokenDetailed(badOwnerToken, {
     allowedRepository: "Weblocalis/task-archive",
     expectedAudiences: ["https://task-archive.weblocalis.workers.dev"]
   });
-  assert.equal(badSubRes.ok, false);
-  assert.equal(badSubRes.reason, "sub-mismatch");
+  assert.equal(badOwnerRes.ok, false);
+  assert.equal(badOwnerRes.reason, "owner-mismatch");
 });
 
 

@@ -1422,7 +1422,7 @@ export default {
         }
       });
     }
-    if (url.pathname === "/api/health") return json({ status: "ok", service: "Mission Radar Cloud" });
+    if (url.pathname === "/api/health") return json({ status: "ok", service: "Mission Radar Cloud", version: "2026-12-29.2" });
     if (url.pathname === "/api/ingest" && request.method === "POST") return ingest(request, env);
     if (url.pathname === "/") return new Response(DASHBOARD, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 

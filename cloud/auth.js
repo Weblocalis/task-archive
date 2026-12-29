@@ -297,9 +297,6 @@ export async function verifyGitHubOidcTokenDetailed(
   const tokenSub = String(payload.sub || "").trim().toLowerCase();
   if (!constantTimeEqual(tokenRepo, repo)) return { ok: false, reason: "repo-mismatch" };
   if (!tokenSub) return { ok: false, reason: "sub-missing" };
-  if (tokenSub.startsWith("repo:") && tokenSub !== `repo:${repo}` && !tokenSub.startsWith(`repo:${repo}:`)) {
-    return { ok: false, reason: "sub-mismatch" };
-  }
   const owner = repo.split("/")[0];
   if (payload.repository_owner && String(payload.repository_owner).trim().toLowerCase() !== owner) {
     return { ok: false, reason: "owner-mismatch" };
