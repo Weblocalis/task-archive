@@ -637,6 +637,15 @@ export function validateInterventionInput(input) {
   if (amountEUR !== null && (amountEUR < 0 || amountEUR > 50000)) {
     throw new Error("Le montant brut est invalide.");
   }
+  const bonusEUR = toNum(input.bonusEUR);
+  if (bonusEUR !== null) {
+    if (bonusEUR < 0 || bonusEUR > 50000) {
+      throw new Error("Le montant de la prime TaskRabbit est invalide.");
+    }
+    if (amountEUR !== null && bonusEUR > amountEUR) {
+      throw new Error("La prime TaskRabbit incluse ne peut pas dépasser le montant brut total.");
+    }
+  }
 
   const rawLat = toNum(input.latitude);
   const rawLon = toNum(input.longitude);
@@ -685,6 +694,7 @@ export function validateInterventionInput(input) {
     startTime,
     durationMinutes,
     amountEUR,
+    bonusEUR,
     notes,
     status,
     originAddress,
@@ -711,6 +721,7 @@ export function rowToIntervention(row) {
     startTime: row.start_time,
     durationMinutes: row.duration_minutes !== null && row.duration_minutes !== undefined ? Number(row.duration_minutes) : null,
     amountEUR: row.amount_eur !== null && row.amount_eur !== undefined ? Number(row.amount_eur) : null,
+    bonusEUR: row.bonus_eur !== null && row.bonus_eur !== undefined ? Number(row.bonus_eur) : null,
     notes: row.notes || "",
     status: row.status || "acceptée",
     originAddress: row.origin_address || "",
@@ -730,10 +741,24 @@ export async function ensureItinerarySchema(env) {
       "id TEXT PRIMARY KEY, task_ref TEXT, title TEXT NOT NULL, address TEXT, postcode TEXT, city TEXT, " +
       "latitude REAL, longitude REAL, geocode_verified INTEGER NOT NULL DEFAULT 0, " +
       "intervention_date TEXT NOT NULL, start_time TEXT NOT NULL, duration_minutes INTEGER, " +
-      "amount_eur REAL, notes TEXT, status TEXT NOT NULL DEFAULT 'acceptée', " +
+      "amount_eur REAL, bonus_eur REAL, notes TEXT, status TEXT NOT NULL DEFAULT 'acceptée', " +
       "origin_address TEXT, origin_postcode TEXT, origin_city TEXT, origin_latitude REAL, origin_longitude REAL, " +
       "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
   ).run();
+  // Idempotent upgrade for existing SQLite / Cloudflare D1 databases created before bonus_eur
+  try {
+    const pInfo = await env.DB.prepare("PRAGMA table_info(planned_interventions)").all();
+    const pCols = new Set((Array.isArray(pInfo && pInfo.results) ? pInfo.results : []).map((c) => c && c.name).filter(Boolean));
+    if (!pCols.has("bonus_eur")) {
+      await env.DB.prepare("ALTER TABLE planned_interventions ADD COLUMN bonus_eur REAL").run();
+    }
+  } catch {
+    try {
+      await env.DB.prepare("ALTER TABLE planned_interventions ADD COLUMN bonus_eur REAL").run();
+    } catch {
+      // Ignore if column already exists
+    }
+  }
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS itinerary_settings (" +
       "id INTEGER PRIMARY KEY CHECK (id = 1), start_address TEXT, start_postcode TEXT, start_city TEXT, " +

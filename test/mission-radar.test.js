@@ -2838,3 +2838,137 @@ test("primes : une fiche met à jour uniquement la mission correspondante à pai
   const { evaluations } = await (await api("itinerary/evaluate", {})).json();
   assert.equal(evaluations.find(m => m.taskId === mission.taskId).bonusEUR, 21);
 });
+
+test("urssaf-csv-and-bonus-split: distingue part client et primes TaskRabbit, protège et génère le CSV du mois en cours", async () => {
+  assert.throws(() => validateInterventionInput({
+    title: "Prime invalide",
+    date: "2026-12-10",
+    startTime: "10:00",
+    amountEUR: 50,
+    bonusEUR: 60
+  }));
+  assert.throws(() => validateInterventionInput({
+    title: "Prime négative",
+    date: "2026-12-10",
+    startTime: "10:00",
+    amountEUR: 50,
+    bonusEUR: -5
+  }));
+
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
+
+  // Export CSV requires authentication
+  const unauthCsv = await worker.fetch(new Request("https://local/api/monthly-summary/csv"), env);
+  assert.equal(unauthCsv.status, 401);
+
+  await worker.fetch(new Request("https://local/api/settings", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ postcode: "17000", urssafRatePercent: 20, monthlyGoalEUR: 1000 })
+  }), env);
+
+  const monthKey = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit" }).format(new Date());
+  const otherMonth = monthKey.endsWith("-01") ? `${monthKey.slice(0, 4)}-02` : `${monthKey.slice(0, 4)}-01`;
+
+  // Intervention in current month with included TaskRabbit bonus + formula-like title
+  const createRes = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      title: "=Montage IKEA",
+      taskRef: "1312939",
+      postcode: "17000",
+      city: "La Rochelle",
+      date: `${monthKey}-12`,
+      startTime: "09:30",
+      durationMinutes: 90,
+      amountEUR: 100,
+      bonusEUR: 25,
+      status: "acceptée"
+    })
+  }), env);
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.equal(created.intervention.bonusEUR, 25);
+
+  // Second intervention without bonus in current month
+  await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      title: "Fixation étagère",
+      postcode: "17000",
+      city: "La Rochelle",
+      date: `${monthKey}-18`,
+      startTime: "14:00",
+      durationMinutes: 60,
+      amountEUR: 50,
+      status: "acceptée"
+    })
+  }), env);
+
+  // Intervention in another month must not leak into current-month CSV or monthly split
+  await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      title: "Hors mois courant",
+      postcode: "17000",
+      city: "La Rochelle",
+      date: `${otherMonth}-05`,
+      startTime: "10:00",
+      durationMinutes: 60,
+      amountEUR: 200,
+      bonusEUR: 40,
+      status: "acceptée"
+    })
+  }), env);
+
+  const summary = await (await worker.fetch(new Request("https://local/api/monthly-summary", { headers: auth }), env)).json();
+  assert.equal(summary.grossEUR, 150);
+  assert.equal(summary.clientGrossEUR, 125);
+  assert.equal(summary.bonusEUR, 25);
+  assert.equal(summary.bonusCount, 1);
+  assert.equal(summary.urssafEUR, 30);
+  assert.equal(summary.urssafClientEUR, 25);
+  assert.equal(summary.urssafBonusEUR, 5);
+  assert.equal(summary.yearGrossEUR, 350);
+  assert.equal(summary.yearBonusEUR, 65);
+  assert.equal(summary.goalEUR, 1000);
+
+  const csvRes = await worker.fetch(new Request("https://local/api/monthly-summary/csv", { headers: auth }), env);
+  assert.equal(csvRes.status, 200);
+  assert.ok((csvRes.headers.get("content-type") || "").includes("text/csv"));
+  assert.ok((csvRes.headers.get("content-disposition") || "").includes(`mission-radar-urssaf-${monthKey}.csv`));
+  const csvBytes = new Uint8Array(await csvRes.arrayBuffer());
+  assert.deepEqual(Array.from(csvBytes.slice(0, 3)), [0xEF, 0xBB, 0xBF], "UTF-8 BOM must be present on wire");
+  const csv = new TextDecoder("utf-8", { ignoreBOM: true }).decode(csvBytes);
+  assert.ok(csv.startsWith("\uFEFF"));
+  assert.ok(csv.includes("'=Montage IKEA"), "formula injection must be neutralized");
+  assert.ok(csv.includes("Fixation étagère"));
+  assert.ok(!csv.includes("Hors mois courant"), "CSV must stay scoped to current month");
+  assert.ok(csv.includes("TOTAL MOIS"));
+  assert.ok(csv.includes("150,00;125,00;25,00;30,00"));
+
+  // Update bonus via PUT and verify monthly summary reflects new split
+  const updRes = await worker.fetch(new Request(`https://local/api/itinerary/interventions/${created.id}`, {
+    method: "PUT",
+    headers: auth,
+    body: JSON.stringify({ bonusEUR: 10 })
+  }), env);
+  assert.equal(updRes.status, 200);
+  const summaryAfter = await (await worker.fetch(new Request("https://local/api/monthly-summary", { headers: auth }), env)).json();
+  assert.equal(summaryAfter.clientGrossEUR, 140);
+  assert.equal(summaryAfter.bonusEUR, 10);
+
+  // Dashboard UI hooks & valid JS
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+  for (const id of ["goalBonusBreakdown", "goalClientVal", "goalBonusVal", "exportMonthCsvBtn", "itinBonus"]) {
+    assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
+  }
+  assert.ok(m[1].includes("/api/monthly-summary/csv"));
+});
+

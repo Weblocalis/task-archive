@@ -542,7 +542,7 @@ function parseHHMMToMinutes(value) {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
+async function buildMonthlySummaryData(env, nowDate = new Date()) {
   const settings = await getSettings(env);
   await ensureItinerarySchema(env);
   const monthKey = localDateKey(nowDate).slice(0, 7);
@@ -556,9 +556,12 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
     (s) => s.status === "acceptée" && String(s.date || "").slice(0, 7) === monthKey
   );
   let grossEUR = 0;
+  let bonusEUR = 0;
+  let bonusCount = 0;
   let durationMinutes = 0;
   let travelCostEUR = 0;
   let travelLegsUsed = 0;
+  const monthRows = [];
 
   // Read cached road distances from D1 without triggering external OSRM calls
   let cachedLegs = [];
@@ -583,6 +586,7 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
       ? `${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`
       : null;
 
+  const urssafRate = Number(settings.urssafRatePercent) || 0;
   const itinSettings = await getItinerarySettings(env);
   let prevKey = makeCoordKey(itinSettings.startLatitude, itinSettings.startLongitude);
   // Walk all accepted interventions chronologically up to end of current month so prevKey is accurate
@@ -593,30 +597,62 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
     const stepKey = makeCoordKey(step.latitude, step.longitude);
     const inMonth = String(step.date || "").slice(0, 7) === monthKey;
     if (inMonth) {
-      grossEUR += Number(step.amountEUR) || 0;
+      const stepGross = Number(step.amountEUR) || 0;
+      const rawBonus = step.bonusEUR !== null && step.bonusEUR !== undefined ? Number(step.bonusEUR) : 0;
+      const stepBonus = Number.isFinite(rawBonus) && rawBonus > 0 ? Math.min(stepGross, rawBonus) : 0;
+      const stepClient = Math.max(0, stepGross - stepBonus);
+      grossEUR += stepGross;
+      bonusEUR += stepBonus;
+      if (stepBonus > 0) bonusCount += 1;
       durationMinutes += Number(step.durationMinutes) || 0;
+      let stepTravelCost = 0;
       const originKey = makeCoordKey(step.originLatitude, step.originLongitude) || prevKey;
       if (originKey && stepKey) {
         const dist = legByPair.get(`${originKey}=>${stepKey}`);
         if (Number.isFinite(dist)) {
-          travelCostEUR += dist * costPerKm;
+          stepTravelCost = dist * costPerKm;
+          travelCostEUR += stepTravelCost;
           travelLegsUsed += 1;
         }
       }
+      const stepUrssaf = stepGross * (urssafRate / 100);
+      monthRows.push({
+        date: step.date || "",
+        startTime: step.startTime || "",
+        title: step.title || "",
+        taskRef: step.taskRef || "",
+        status: step.status || "acceptée",
+        postcode: step.postcode || "",
+        city: step.city || "",
+        durationMinutes: Number(step.durationMinutes) || 0,
+        amountEUR: Math.round(stepGross * 100) / 100,
+        clientGrossEUR: Math.round(stepClient * 100) / 100,
+        bonusEUR: Math.round(stepBonus * 100) / 100,
+        urssafEUR: Math.round(stepUrssaf * 100) / 100,
+        travelCostEUR: Math.round(stepTravelCost * 100) / 100,
+        netEUR: Math.round((stepGross - stepUrssaf - stepTravelCost) * 100) / 100
+      });
     }
     if (stepKey) prevKey = stepKey;
   }
 
   const yearKey = monthKey.slice(0, 4);
   let yearGrossEUR = 0;
+  let yearBonusEUR = 0;
   for (const step of interventions) {
     if (step.status === "acceptée" && String(step.date || "").slice(0, 4) === yearKey) {
-      yearGrossEUR += Number(step.amountEUR) || 0;
+      const g = Number(step.amountEUR) || 0;
+      const rb = step.bonusEUR !== null && step.bonusEUR !== undefined ? Number(step.bonusEUR) : 0;
+      const b = Number.isFinite(rb) && rb > 0 ? Math.min(g, rb) : 0;
+      yearGrossEUR += g;
+      yearBonusEUR += b;
     }
   }
 
-  const urssafRate = Number(settings.urssafRatePercent) || 0;
+  const clientGrossEUR = Math.max(0, grossEUR - bonusEUR);
   const urssafEUR = grossEUR * (urssafRate / 100);
+  const urssafClientEUR = clientGrossEUR * (urssafRate / 100);
+  const urssafBonusEUR = bonusEUR * (urssafRate / 100);
   const afterUrssafEUR = grossEUR - urssafEUR;
   const yearUrssafProvisionEUR = yearGrossEUR * (urssafRate / 100);
   const netEUR = grossEUR - urssafEUR - travelCostEUR;
@@ -626,26 +662,112 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
   const totalHours = Math.round((durationMinutes / 60) * 10) / 10;
 
   return {
-    monthKey,
-    monthLabel,
-    yearKey,
-    interventionCount: acceptedInMonth.length,
-    totalHours,
-    grossEUR: Math.round(grossEUR * 100) / 100,
-    travelCostEUR: Math.round(travelCostEUR * 100) / 100,
-    travelLegsUsed,
-    travelLegsExpected: acceptedInMonth.length,
-    urssafRatePercent: urssafRate,
-    urssafEUR: Math.round(urssafEUR * 100) / 100,
-    urssafProvisionEUR: Math.round(urssafEUR * 100) / 100,
-    afterUrssafEUR: Math.round(afterUrssafEUR * 100) / 100,
-    yearGrossEUR: Math.round(yearGrossEUR * 100) / 100,
-    yearUrssafProvisionEUR: Math.round(yearUrssafProvisionEUR * 100) / 100,
-    netEUR: Math.round(netEUR * 100) / 100,
-    goalEUR: Math.round(goalEUR * 100) / 100,
-    progressPercent,
-    remainingEUR: Math.round(remainingEUR * 100) / 100
+    summary: {
+      monthKey,
+      monthLabel,
+      yearKey,
+      interventionCount: acceptedInMonth.length,
+      totalHours,
+      grossEUR: Math.round(grossEUR * 100) / 100,
+      clientGrossEUR: Math.round(clientGrossEUR * 100) / 100,
+      bonusEUR: Math.round(bonusEUR * 100) / 100,
+      bonusCount,
+      travelCostEUR: Math.round(travelCostEUR * 100) / 100,
+      travelLegsUsed,
+      travelLegsExpected: acceptedInMonth.length,
+      urssafRatePercent: urssafRate,
+      urssafEUR: Math.round(urssafEUR * 100) / 100,
+      urssafClientEUR: Math.round(urssafClientEUR * 100) / 100,
+      urssafBonusEUR: Math.round(urssafBonusEUR * 100) / 100,
+      urssafProvisionEUR: Math.round(urssafEUR * 100) / 100,
+      afterUrssafEUR: Math.round(afterUrssafEUR * 100) / 100,
+      yearGrossEUR: Math.round(yearGrossEUR * 100) / 100,
+      yearBonusEUR: Math.round(yearBonusEUR * 100) / 100,
+      yearUrssafProvisionEUR: Math.round(yearUrssafProvisionEUR * 100) / 100,
+      netEUR: Math.round(netEUR * 100) / 100,
+      goalEUR: Math.round(goalEUR * 100) / 100,
+      progressPercent,
+      remainingEUR: Math.round(remainingEUR * 100) / 100
+    },
+    rows: monthRows
   };
+}
+
+async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
+  const { summary } = await buildMonthlySummaryData(env, nowDate);
+  return summary;
+}
+
+function escapeCsvCell(value) {
+  let str = String(value ?? "");
+  // Prevent CSV formula injection when opened in Excel / Google Sheets
+  if (/^[=+\-@\t\r]/.test(str)) str = "'" + str;
+  if (/[;"\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+  return str;
+}
+
+function formatCsvNumber(num) {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return "0,00";
+  return n.toFixed(2).replace(".", ",");
+}
+
+function buildMonthlyCsv({ summary, rows }) {
+  const header = [
+    "Date",
+    "Heure",
+    "Intervention",
+    "Ref Task",
+    "Statut",
+    "Code postal",
+    "Ville",
+    "Duree (min)",
+    "Montant brut total (EUR)",
+    "Part client (EUR)",
+    "Prime TaskRabbit incluse (EUR)",
+    `URSSAF estimee ${summary.urssafRatePercent}% (EUR)`,
+    "Frais route estimes (EUR)",
+    "Net estime (EUR)"
+  ].map(escapeCsvCell).join(";");
+
+  const totalMinutes = rows.reduce((sum, r) => sum + (Number(r.durationMinutes) || 0), 0);
+  const lines = [header];
+  for (const r of rows) {
+    lines.push([
+      escapeCsvCell(r.date),
+      escapeCsvCell(r.startTime),
+      escapeCsvCell(r.title),
+      escapeCsvCell(r.taskRef),
+      escapeCsvCell(r.status),
+      escapeCsvCell(r.postcode),
+      escapeCsvCell(r.city),
+      escapeCsvCell(r.durationMinutes),
+      escapeCsvCell(formatCsvNumber(r.amountEUR)),
+      escapeCsvCell(formatCsvNumber(r.clientGrossEUR)),
+      escapeCsvCell(formatCsvNumber(r.bonusEUR)),
+      escapeCsvCell(formatCsvNumber(r.urssafEUR)),
+      escapeCsvCell(formatCsvNumber(r.travelCostEUR)),
+      escapeCsvCell(formatCsvNumber(r.netEUR))
+    ].join(";"));
+  }
+  lines.push([
+    escapeCsvCell("TOTAL MOIS"),
+    escapeCsvCell(summary.monthKey),
+    escapeCsvCell(`${summary.interventionCount} intervention(s)`),
+    "",
+    "",
+    "",
+    "",
+    escapeCsvCell(totalMinutes),
+    escapeCsvCell(formatCsvNumber(summary.grossEUR)),
+    escapeCsvCell(formatCsvNumber(summary.clientGrossEUR)),
+    escapeCsvCell(formatCsvNumber(summary.bonusEUR)),
+    escapeCsvCell(formatCsvNumber(summary.urssafEUR)),
+    escapeCsvCell(formatCsvNumber(summary.travelCostEUR)),
+    escapeCsvCell(formatCsvNumber(summary.netEUR))
+  ].join(";"));
+
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
 }
 
 function getGitHubApiToken(env) {
@@ -1088,12 +1210,12 @@ async function handleItineraryRequest(request, env, url) {
     await env.DB.prepare(
       "INSERT INTO planned_interventions (" +
         "id, task_ref, title, address, postcode, city, latitude, longitude, geocode_verified, " +
-        "intervention_date, start_time, duration_minutes, amount_eur, notes, status, " +
+        "intervention_date, start_time, duration_minutes, amount_eur, bonus_eur, notes, status, " +
         "origin_address, origin_postcode, origin_city, origin_latitude, origin_longitude, created_at, updated_at" +
-      ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(
       id, v.taskRef, v.title, v.address, v.postcode, v.city, v.latitude, v.longitude, v.geocodeVerified,
-      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.notes, v.status,
+      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.bonusEUR, v.notes, v.status,
       v.originAddress, v.originPostcode, v.originCity, v.originLatitude, v.originLongitude, now, now
     ).run();
     const saved = rowToIntervention(await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first());
@@ -1155,12 +1277,12 @@ async function handleItineraryRequest(request, env, url) {
     await env.DB.prepare(
       "UPDATE planned_interventions SET " +
         "task_ref = ?, title = ?, address = ?, postcode = ?, city = ?, latitude = ?, longitude = ?, geocode_verified = ?, " +
-        "intervention_date = ?, start_time = ?, duration_minutes = ?, amount_eur = ?, notes = ?, status = ?, " +
+        "intervention_date = ?, start_time = ?, duration_minutes = ?, amount_eur = ?, bonus_eur = ?, notes = ?, status = ?, " +
         "origin_address = ?, origin_postcode = ?, origin_city = ?, origin_latitude = ?, origin_longitude = ?, updated_at = ? " +
       "WHERE id = ?"
     ).bind(
       v.taskRef, v.title, v.address, v.postcode, v.city, v.latitude, v.longitude, v.geocodeVerified,
-      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.notes, v.status,
+      v.date, v.startTime, v.durationMinutes, v.amountEUR, v.bonusEUR, v.notes, v.status,
       v.originAddress, v.originPostcode, v.originCity, v.originLatitude, v.originLongitude, now, id
     ).run();
     const saved = rowToIntervention(await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first());
@@ -1399,6 +1521,20 @@ export default {
     if (url.pathname === "/api/monthly-summary" && request.method === "GET") {
       if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       return json(await buildMonthlySummaryPayload(env, new Date()));
+    }
+    if (url.pathname === "/api/monthly-summary/csv" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
+      const data = await buildMonthlySummaryData(env, new Date());
+      const csv = buildMonthlyCsv(data);
+      const filename = `mission-radar-urssaf-${data.summary.monthKey}.csv`;
+      return new Response(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": `attachment; filename="${filename}"`,
+          "cache-control": "no-store"
+        }
+      });
     }
     if (url.pathname === "/api/automation/status" && request.method === "GET") {
       if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
