@@ -26,6 +26,13 @@ try {
     for (const tab of ['Itinerary', 'Settings', 'Import', 'Missions']) {
       const button = nav.locator('[data-tab="tab' + tab + '"]');
       await button.click();
+      assert.equal(await page.locator('.view-pane.active .page-heading h1').innerText(), await button.innerText());
+      if (tab === 'Itinerary') {
+        await page.locator('#tabItinerary .page-heading button').click();
+        assert.ok(await page.locator('#itinCfgAddress').isVisible());
+        await page.locator('#itinSettingsDetails summary').click();
+        await button.click();
+      }
       if (tab === 'Settings') {
         for (const summary of await page.locator('#tabSettings summary').all()) {
           await summary.click();

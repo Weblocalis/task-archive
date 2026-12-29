@@ -28,8 +28,8 @@ export const MANIFEST_DATA = {
   display: "standalone",
   orientation: "portrait-primary",
   lang: "fr",
-  theme_color: "#1d4ed8",
-  background_color: "#f1f5f9",
+  theme_color: "#090d14",
+  background_color: "#090d14",
   icons: [
     { src: "/pwa-192x192.png", sizes: "192x192", type: "image/png", purpose: "any" },
     { src: "/pwa-512x512.png", sizes: "512x512", type: "image/png", purpose: "any" },
