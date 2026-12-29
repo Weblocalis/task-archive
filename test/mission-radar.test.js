@@ -2807,7 +2807,33 @@ test("oidc-hardening: strips x5c/x5t JWK fields, refreshes JWKS on unknown kid, 
     clearJwksCache();
     ensureTestJwksSeeded();
   }
+
+  // 4. Accepts customized GitHub OIDC sub formats when payload.repository matches, rejects mismatched repo: sub
+  const customSubToken = makeTestGitHubOidcJwt({
+    aud: "https://task-archive.weblocalis.workers.dev",
+    sub: "job_workflow_ref:Weblocalis/task-archive/.github/workflows/mission-radar-collector.yml@refs/heads/main",
+    repository: "Weblocalis/task-archive",
+    repository_owner: "Weblocalis"
+  });
+  const customSubRes = await verifyGitHubOidcTokenDetailed(customSubToken, {
+    allowedRepository: "Weblocalis/task-archive",
+    expectedAudiences: ["https://task-archive.weblocalis.workers.dev"]
+  });
+  assert.equal(customSubRes.ok, true);
+
+  const badSubToken = makeTestGitHubOidcJwt({
+    aud: "https://task-archive.weblocalis.workers.dev",
+    sub: "repo:evil/fork:ref:refs/heads/main",
+    repository: "Weblocalis/task-archive"
+  });
+  const badSubRes = await verifyGitHubOidcTokenDetailed(badSubToken, {
+    allowedRepository: "Weblocalis/task-archive",
+    expectedAudiences: ["https://task-archive.weblocalis.workers.dev"]
+  });
+  assert.equal(badSubRes.ok, false);
+  assert.equal(badSubRes.reason, "sub-mismatch");
 });
+
 
 
 
