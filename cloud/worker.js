@@ -38,7 +38,7 @@ import {
   parseCookieValue,
   signUserSessionCookieValue,
   verifyFirebaseGoogleToken,
-  verifyGitHubOidcToken,
+  verifyGitHubOidcTokenDetailed,
   verifyUserSessionCookieValue
 } from "./auth.js";
 
@@ -538,11 +538,11 @@ async function ingest(request, env) {
       url.origin,
       "https://task-archive.weblocalis.workers.dev"
     ].filter(Boolean);
-    const oidc = await verifyGitHubOidcToken(bearer, {
+    const oidc = await verifyGitHubOidcTokenDetailed(bearer, {
       allowedRepository: resolveAllowedGitHubRepo(env),
       expectedAudiences
     });
-    if (!oidc) return json({ error: "Unauthorized" }, 401);
+    if (!oidc.ok) return json({ error: "Unauthorized", reason: `oidc:${oidc.reason}` }, 401);
   }
   let body;
   try {

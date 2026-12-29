@@ -61,41 +61,70 @@ function decodeBase64UrlJson(b64url) {
   return JSON.parse(text);
 }
 
-async function fetchJwks(url) {
-  const key = String(url);
-  const cached = jwksCache.get(key);
-  if (cached && cached.expiresAt > Date.now() && cached.jwks && Array.isArray(cached.jwks.keys)) {
-    return cached.jwks;
-  }
+async function fetchJwksOnce(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await fetch(key, {
+    const res = await fetch(url, {
       signal: controller.signal,
-      headers: { accept: "application/json" }
+      headers: {
+        accept: "application/json",
+        "user-agent": "MissionRadar-Worker"
+      }
     });
-    if (!res.ok) throw new Error(`JWKS HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`JWKS HTTP ${res.status}`);
+      err.retryable = res.status >= 500 || res.status === 429;
+      throw err;
+    }
     const jwks = await res.json();
     if (!jwks || !Array.isArray(jwks.keys)) throw new Error("JWKS invalide");
     const cc = String(res.headers.get("cache-control") || "");
     const maxAgeMatch = cc.match(/max-age=(\d+)/i);
     const ttl = maxAgeMatch ? Math.min(86400, Math.max(60, Number(maxAgeMatch[1]))) : 3600;
-    jwksCache.set(key, { jwks, expiresAt: Date.now() + ttl * 1000 });
-    return jwks;
+    return { jwks, ttl };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function verifyRs256Jwt(
+async function fetchJwks(url, { forceRefresh = false } = {}) {
+  const key = String(url);
+  const cached = jwksCache.get(key);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now() && cached.jwks && Array.isArray(cached.jwks.keys)) {
+    return { jwks: cached.jwks, fromCache: true };
+  }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const { jwks, ttl } = await fetchJwksOnce(key);
+      jwksCache.set(key, { jwks, expiresAt: Date.now() + ttl * 1000 });
+      return { jwks, fromCache: false };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0 && (err.retryable || err.name === "AbortError" || err instanceof TypeError)) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      break;
+    }
+  }
+  throw lastErr || new Error("JWKS fetch failed");
+}
+
+function normalizeAudienceValue(v) {
+  return String(v || "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+export async function verifyRs256JwtDetailed(
   token,
   { jwksUrl, expectedIssuer, expectedAudience, nowSec = Math.floor(Date.now() / 1000) } = {}
 ) {
   const raw = String(token || "").trim();
   const parts = raw.split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return { ok: false, reason: "jwt-malformed" };
   const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return null;
+  if (!headerB64 || !payloadB64 || !sigB64) return { ok: false, reason: "jwt-malformed" };
 
   let header;
   let payload;
@@ -103,50 +132,84 @@ export async function verifyRs256Jwt(
     header = decodeBase64UrlJson(headerB64);
     payload = decodeBase64UrlJson(payloadB64);
   } catch {
-    return null;
+    return { ok: false, reason: "jwt-parse-error" };
   }
   if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
-    return null;
+    return { ok: false, reason: "alg-or-kid-invalid" };
   }
-  if (!payload || typeof payload !== "object") return null;
+  if (!payload || typeof payload !== "object") return { ok: false, reason: "jwt-payload-invalid" };
 
   // Validate standard claims before crypto work
-  if (expectedIssuer && payload.iss !== expectedIssuer) return null;
+  if (expectedIssuer && normalizeAudienceValue(payload.iss) !== normalizeAudienceValue(expectedIssuer)) {
+    return { ok: false, reason: "issuer-mismatch" };
+  }
   if (expectedAudience) {
-    const allowedAuds = Array.isArray(expectedAudience) ? expectedAudience : [expectedAudience];
-    const tokenAuds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    const audOk = tokenAuds.some((a) => typeof a === "string" && allowedAuds.includes(a));
-    if (!audOk) return null;
+    const allowedAuds = (Array.isArray(expectedAudience) ? expectedAudience : [expectedAudience])
+      .map(normalizeAudienceValue)
+      .filter(Boolean);
+    const tokenAuds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud])
+      .map(normalizeAudienceValue)
+      .filter(Boolean);
+    const audOk = tokenAuds.some((a) => allowedAuds.includes(a));
+    if (!audOk) return { ok: false, reason: "audience-mismatch" };
   }
   const exp = Number(payload.exp);
-  if (!Number.isFinite(exp) || exp <= nowSec - 60) return null;
-  if (payload.nbf !== undefined && Number(payload.nbf) > nowSec + 60) return null;
-  if (payload.iat !== undefined && Number(payload.iat) > nowSec + 300) return null;
+  if (!Number.isFinite(exp) || exp <= nowSec - 120) return { ok: false, reason: "token-expired" };
+  if (payload.nbf !== undefined && Number(payload.nbf) > nowSec + 120) return { ok: false, reason: "token-not-before" };
+  if (payload.iat !== undefined && Number(payload.iat) > nowSec + 300) return { ok: false, reason: "token-issued-in-future" };
 
-  let jwks;
+  let jwksResult;
   try {
-    jwks = await fetchJwks(jwksUrl);
+    jwksResult = await fetchJwks(jwksUrl, { forceRefresh: false });
   } catch {
-    return null;
+    return { ok: false, reason: "jwks-fetch-failed" };
   }
-  const jwk = (jwks.keys || []).find((k) => k && k.kid === header.kid && k.kty === "RSA");
-  if (!jwk) return null;
+  let jwk = (jwksResult.jwks.keys || []).find((k) => k && k.kid === header.kid && k.kty === "RSA");
+  if (!jwk && jwksResult.fromCache) {
+    try {
+      jwksResult = await fetchJwks(jwksUrl, { forceRefresh: true });
+      jwk = (jwksResult.jwks.keys || []).find((k) => k && k.kid === header.kid && k.kty === "RSA");
+    } catch {
+      return { ok: false, reason: "jwks-refresh-failed" };
+    }
+  }
+  if (!jwk || !jwk.n || !jwk.e) return { ok: false, reason: "kid-not-found" };
 
+  // Strip optional X.509 metadata (x5c/x5t) so BoringSSL/Cloudflare WebCrypto always imports cleanly
+  const cleanJwk = {
+    kty: "RSA",
+    n: jwk.n,
+    e: jwk.e,
+    alg: "RS256",
+    ext: true
+  };
+
+  let cryptoKey;
   try {
-    const cryptoKey = await crypto.subtle.importKey(
+    cryptoKey = await crypto.subtle.importKey(
       "jwk",
-      jwk,
+      cleanJwk,
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       false,
       ["verify"]
     );
+  } catch {
+    return { ok: false, reason: "jwk-import-failed" };
+  }
+
+  try {
     const sigBytes = base64UrlToBytes(sigB64);
     const dataBytes = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
     const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBytes, dataBytes);
-    return valid ? payload : null;
+    return valid ? { ok: true, payload } : { ok: false, reason: "signature-invalid" };
   } catch {
-    return null;
+    return { ok: false, reason: "signature-verify-error" };
   }
+}
+
+export async function verifyRs256Jwt(token, opts = {}) {
+  const res = await verifyRs256JwtDetailed(token, opts);
+  return res.ok ? res.payload : null;
 }
 
 export async function verifyFirebaseGoogleToken(
@@ -195,7 +258,13 @@ export async function verifyFirebaseGoogleToken(
   };
 }
 
-export async function verifyGitHubOidcToken(
+function normalizeGitHubRepository(value) {
+  let repo = String(value || "").trim();
+  repo = repo.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+  return repo.toLowerCase();
+}
+
+export async function verifyGitHubOidcTokenDetailed(
   oidcToken,
   {
     allowedRepository = DEFAULT_GITHUB_REPOSITORY,
@@ -203,37 +272,46 @@ export async function verifyGitHubOidcToken(
     nowSec = Math.floor(Date.now() / 1000)
   } = {}
 ) {
-  const repo = String(allowedRepository || "").trim().toLowerCase();
-  if (!repo) return null;
+  const repo = normalizeGitHubRepository(allowedRepository);
+  if (!repo) return { ok: false, reason: "allowed-repo-missing" };
   const audList = (Array.isArray(expectedAudiences) ? expectedAudiences : [expectedAudiences])
     .map((a) => String(a || "").trim().replace(/\/+$/, ""))
     .filter(Boolean);
-  if (!audList.length) return null;
+  if (!audList.length) return { ok: false, reason: "expected-audience-missing" };
 
   const expandedAuds = [];
   for (const a of audList) {
     expandedAuds.push(a, `${a}/`);
   }
 
-  const payload = await verifyRs256Jwt(oidcToken, {
+  const jwtRes = await verifyRs256JwtDetailed(oidcToken, {
     jwksUrl: GITHUB_JWKS_URL,
     expectedIssuer: "https://token.actions.githubusercontent.com",
     expectedAudience: expandedAuds,
     nowSec
   });
-  if (!payload) return null;
+  if (!jwtRes.ok) return { ok: false, reason: jwtRes.reason };
 
+  const payload = jwtRes.payload;
   const tokenRepo = String(payload.repository || "").trim().toLowerCase();
   const tokenSub = String(payload.sub || "").trim().toLowerCase();
-  if (!constantTimeEqual(tokenRepo, repo)) return null;
-  if (!tokenSub.startsWith(`repo:${repo}:`)) return null;
+  if (!constantTimeEqual(tokenRepo, repo)) return { ok: false, reason: "repo-mismatch" };
+  if (!tokenSub.startsWith(`repo:${repo}:`)) return { ok: false, reason: "sub-mismatch" };
 
   return {
+    ok: true,
     repository: payload.repository,
     actor: String(payload.actor || ""),
     workflow: String(payload.workflow || ""),
     ref: String(payload.ref || "")
   };
+}
+
+export async function verifyGitHubOidcToken(oidcToken, opts = {}) {
+  const res = await verifyGitHubOidcTokenDetailed(oidcToken, opts);
+  if (!res.ok) return null;
+  const { ok: _ok, ...rest } = res;
+  return rest;
 }
 
 export async function getOrCreateSessionSigningSecret(env) {

@@ -5,7 +5,7 @@ import { extractMissions } from "../src/mission-extractor.js";
 import { haversineKm, scoreMission } from "../src/scoring.js";
 import { inspectBoardState, tryEmailOnlyLogin } from "../src/collector.js";
 import { computeMissionMetrics, validateSettings } from "../cloud/worker.js";
-import { seedJwksCache, FIREBASE_JWKS_URL, GITHUB_JWKS_URL } from "../cloud/auth.js";
+import { seedJwksCache, clearJwksCache, verifyGitHubOidcTokenDetailed, FIREBASE_JWKS_URL, GITHUB_JWKS_URL } from "../cloud/auth.js";
 import { FIREBASE_WEB_CONFIG } from "../cloud/firebase-config.js";
 
 test("extracts date, duration, amount and postcode from an individual portal card", () => {
@@ -2739,6 +2739,74 @@ test("dashboard-github-and-complete-ui: includes GitHub collect controls, Termin
   assert.ok(m[1].includes("/api/github/collect"));
   assert.ok(m[1].includes("/complete"));
   assert.ok(DASHBOARD.includes("Objectif mensuel net"));
+});
+
+test("oidc-hardening: strips x5c/x5t JWK fields, refreshes JWKS on unknown kid, normalizes repo URL, and exposes non-secret reason on 401", async () => {
+  const env = makeInMemoryEnv();
+
+  // 1. Returns explicit non-secret reason on 401 when repository mismatches
+  const wrongRepoRes = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: makeOidcHeaders({ "content-type": "application/json" }, { repository: "autre/depot" }),
+    body: JSON.stringify({ snapshot: true, missions: [] })
+  }), env);
+  assert.equal(wrongRepoRes.status, 401);
+  const wrongRepoJson = await wrongRepoRes.json();
+  assert.equal(wrongRepoJson.error, "Unauthorized");
+  assert.equal(wrongRepoJson.reason, "oidc:repo-mismatch");
+
+  // 2. Normalizes https://github.com/Weblocalis/task-archive when GITHUB_REPOSITORY was set as a URL
+  const urlRepoToken = makeTestGitHubOidcJwt({ aud: "https://task-archive.weblocalis.workers.dev" });
+  const normRes = await verifyGitHubOidcTokenDetailed(urlRepoToken, {
+    allowedRepository: "https://github.com/Weblocalis/task-archive.git",
+    expectedAudiences: ["https://task-archive.weblocalis.workers.dev"]
+  });
+  assert.equal(normRes.ok, true);
+
+  // 3. Cache-miss kid triggers fresh JWKS fetch and strips x5c/x5t metadata cleanly
+  const rotatedKid = "rotated-kid-x5c";
+  const rotatedJwt = (() => {
+    const now = Math.floor(Date.now() / 1000);
+    const headerB64 = toB64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: rotatedKid }));
+    const payloadB64 = toB64Url(JSON.stringify({
+      iss: "https://token.actions.githubusercontent.com",
+      aud: "https://task-archive.weblocalis.workers.dev",
+      sub: "repo:Weblocalis/task-archive:ref:refs/heads/main",
+      repository: "Weblocalis/task-archive",
+      iat: now - 10,
+      nbf: now - 10,
+      exp: now + 600
+    }));
+    const signer = createSign("RSA-SHA256");
+    signer.update(`${headerB64}.${payloadB64}`);
+    signer.end();
+    return `${headerB64}.${payloadB64}.${toB64Url(signer.sign(TEST_PRIVATE_KEY))}`;
+  })();
+
+  seedJwksCache(GITHUB_JWKS_URL, { keys: [TEST_PUBLIC_JWK] }, 3600);
+  const origFetch = globalThis.fetch;
+  let jwksFetches = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url) === GITHUB_JWKS_URL) {
+      jwksFetches += 1;
+      return new Response(JSON.stringify({
+        keys: [{ ...TEST_PUBLIC_JWK, kid: rotatedKid, x5c: ["MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"], x5t: "abc123" }]
+      }), { status: 200, headers: { "content-type": "application/json", "cache-control": "public, max-age=3600" } });
+    }
+    throw new Error("unexpected fetch " + url);
+  };
+  try {
+    const rotatedRes = await verifyGitHubOidcTokenDetailed(rotatedJwt, {
+      allowedRepository: "Weblocalis/task-archive",
+      expectedAudiences: ["https://task-archive.weblocalis.workers.dev"]
+    });
+    assert.equal(rotatedRes.ok, true);
+    assert.equal(jwksFetches, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearJwksCache();
+    ensureTestJwksSeeded();
+  }
 });
 
 
