@@ -2912,7 +2912,7 @@ export const DASHBOARD = [
   "  const hr = val(m.effectiveHourlyEUR);",
   "  return hr !== null && hr > 0 && hr >= getLowRateThreshold();",
   "}",
-  "const esc = (s) => String(s || '').replace(/[&<>'\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', \"'\": '&#39;', '\"': '&quot;' }[c]));",
+  "const esc = (s) => String(s ?? '').replace(/[&<>'\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', \"'\": '&#39;', '\"': '&quot;' }[c]));",
   "const isSafeHttpUrl = (url) => /^https?:\\/\\//i.test(String(url || '').trim());",
   "",
   "function getVerdictClass(label) {",

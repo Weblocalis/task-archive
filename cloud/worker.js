@@ -939,9 +939,11 @@ async function buildAutomationStatusPayload(env) {
   const channelsConfigured = getAlertChannelStatus(env);
   const repoInfo = parseGitHubRepository(env);
   const { results: recentRuns = [] } = await env.DB.prepare(
-    "SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 15"
+    "SELECT trigger, mission_count, created_at FROM collection_runs WHERE trigger != 'scheduled:collector-not-configured' ORDER BY created_at DESC LIMIT 15"
   ).all();
-  const countRow = await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_runs").first();
+  const countRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM collection_runs WHERE trigger != 'scheduled:collector-not-configured'"
+  ).first();
   const totalRuns = Number(countRow && countRow.count ? countRow.count : recentRuns.length);
   const failedRunsCount = recentRuns.filter((r) => /not-configured|fail|error/i.test(String(r.trigger || ""))).length;
   const lastRun = recentRuns[0] || null;
@@ -1725,7 +1727,7 @@ export default {
     }
     if (url.pathname === "/api/runs" && request.method === "GET") {
       if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
-      const { results = [] } = await env.DB.prepare("SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 30").all();
+      const { results = [] } = await env.DB.prepare("SELECT trigger, mission_count, created_at FROM collection_runs WHERE trigger != 'scheduled:collector-not-configured' ORDER BY created_at DESC LIMIT 30").all();
       return json({ runs: results });
     }
     if (url.pathname === "/api/sync-remote" && (request.method === "POST" || request.method === "GET")) {
@@ -1851,7 +1853,7 @@ export default {
     const slots = (env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00").split(",").map((s) => s.trim());
     if (!slots.includes(time)) return;
     if (!env.COLLECTOR_URL) {
-      await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, nowDate.toISOString()).run();
+      // GitHub Actions gère les collectes planifiées via OIDC : ne pas polluer collection_runs.
       return;
     }
     ctx.waitUntil((async () => {

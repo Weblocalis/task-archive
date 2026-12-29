@@ -2972,3 +2972,37 @@ test("urssaf-csv-and-bonus-split: distingue part client et primes TaskRabbit, pr
   assert.ok(m[1].includes("/api/monthly-summary/csv"));
 });
 
+test("scheduled-no-noise-and-esc-zero: n'enregistre plus scheduled:collector-not-configured et préserve 0 dans esc()", async () => {
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
+
+  // Simulate scheduled cron at 16:00 Paris without COLLECTOR_URL (GitHub Actions handles collection via OIDC)
+  const pending = [];
+  const ctx = { waitUntil: (p) => pending.push(p) };
+  await worker.scheduled({ scheduledTime: new Date("2026-12-29T15:00:00.000Z").getTime() }, env, ctx);
+  await Promise.all(pending);
+
+  const { results: rawAfterCron = [] } = await env.DB.prepare("SELECT trigger FROM collection_runs").all();
+  assert.equal(rawAfterCron.length, 0, "cron without COLLECTOR_URL must not insert fake error rows");
+
+  // Seed a legacy not-configured row and a valid GitHub Actions run
+  await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
+    .bind("github-actions-cron", 8, new Date(Date.now() - 60000).toISOString()).run();
+  await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
+    .bind("scheduled:collector-not-configured", 0, new Date().toISOString()).run();
+
+  const runsData = await (await worker.fetch(new Request("https://local/api/runs", { headers: auth }), env)).json();
+  assert.equal(runsData.runs.length, 1);
+  assert.equal(runsData.runs[0].trigger, "github-actions-cron");
+
+  const statusData = await (await worker.fetch(new Request("https://local/api/automation/status", { headers: auth }), env)).json();
+  assert.equal(statusData.status, "ok");
+  assert.equal(statusData.totalRuns, 1);
+  assert.equal(statusData.failedRunsCount, 0);
+  assert.equal(statusData.lastRun.trigger, "github-actions-cron");
+
+  // Ensure esc(0) renders "0" instead of ""
+  assert.ok(DASHBOARD.includes("const esc = (s) => String(s ?? '')"));
+});
+
+
