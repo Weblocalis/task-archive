@@ -126,8 +126,8 @@ async function main() {
       if (result.ingestStatus?.error) {
         throw new Error(`Ingestion échouée : ${result.ingestStatus.error}`);
       }
-      if (result.ingestStatus?.skipped && result.ingestStatus?.reason === "no-ingest-token") {
-        throw new Error("Ingestion impossible : INGEST_TOKEN manquant alors que INGEST_URL est défini.");
+      if (result.ingestStatus?.skipped && result.ingestStatus?.reason === "no-oidc-token") {
+        throw new Error("Ingestion impossible : jeton OIDC GitHub absent alors que INGEST_URL est défini.");
       }
     }
     return;

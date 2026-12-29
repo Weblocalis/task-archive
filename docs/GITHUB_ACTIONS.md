@@ -11,7 +11,8 @@ Dans le dépôt `Weblocalis/task-archive` : **Settings → Secrets and variables
 | Nom | Description |
 | --- | --- |
 | `PORTAL_EMAIL` | Adresse e-mail utilisée pour la connexion au portail sans mot de passe. |
-| `INGEST_TOKEN` | Jeton Bearer identique au secret `INGEST_TOKEN` du Worker Cloudflare. |
+
+L'envoi des missions vers Cloudflare (`/api/ingest`) s'authentifie automatiquement via **GitHub Actions OIDC** (`permissions: id-token: write`), vérifié côté Worker pour le dépôt `Weblocalis/task-archive` sans aucun jeton manuel.
 
 ### Variables optionnelles (onglet Variables)
 

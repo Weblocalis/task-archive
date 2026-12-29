@@ -24,6 +24,23 @@ import {
   dispatchDailyDigest,
   dispatchStaleCollectorAlert
 } from "./alerts.js";
+import {
+  DEFAULT_ALLOWED_OWNER_EMAIL,
+  DEFAULT_GITHUB_REPOSITORY,
+  FIREBASE_WEB_CONFIG
+} from "./firebase-config.js";
+import {
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  buildSessionCookieHeader,
+  getOrCreateSessionSigningSecret,
+  isSafeCookieMutationRequest,
+  parseCookieValue,
+  signUserSessionCookieValue,
+  verifyFirebaseGoogleToken,
+  verifyGitHubOidcToken,
+  verifyUserSessionCookieValue
+} from "./auth.js";
 
 const ALLOWED_TRACKING_STATUSES = ["nouvelle", "a_suivre", "en_attente", "ignoree"];
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -380,15 +397,10 @@ async function cloudScore(mission, env, cache, settings) {
   }
   return computeMissionMetrics(mission, straightDistance, { ...settings, postcode }, destPostcode);
 }
-async function ingest(request, env) {
-  const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
-  const token = auth.replace(/^Bearer\s+/i, "").trim();
-  const expected = String(env.INGEST_TOKEN || "").trim();
-  if (!expected || !token || token !== expected) return json({ error: "Unauthorized" }, 401);
-  let body; try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
-  if (body.snapshot !== true) return json({ error: "A full snapshot is required" }, 400);
-  if (!Array.isArray(body.missions) || body.missions.length > 200) return json({ error: "missions must be an array (max 200)" }, 400);
-  if (body.missions.some((m) => !m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128)) return json({ error: "Every mission requires a valid taskId" }, 400);
+async function ingestMissionsPayload(body, env) {
+  if (!body || body.snapshot !== true) return { ok: false, status: 400, data: { error: "A full snapshot is required" } };
+  if (!Array.isArray(body.missions) || body.missions.length > 200) return { ok: false, status: 400, data: { error: "missions must be an array (max 200)" } };
+  if (body.missions.some((m) => !m || typeof m.taskId !== "string" || !m.taskId || m.taskId.length > 128)) return { ok: false, status: 400, data: { error: "Every mission requires a valid taskId" } };
   const now = new Date().toISOString();
   const postcodeCache = new Map();
   const settings = await getSettings(env);
@@ -401,7 +413,7 @@ async function ingest(request, env) {
     const clean = Object.fromEntries(allowedFields.filter((k) => k in m).map((k) => [k, m[k]]));
     return env.DB.prepare("INSERT INTO missions (task_id, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at").bind(clean.taskId, JSON.stringify(clean), now);
   });
-  if (statements.some((s) => !s)) return json({ error: "Every mission requires a valid taskId" }, 400);
+  if (statements.some((s) => !s)) return { ok: false, status: 400, data: { error: "Every mission requires a valid taskId" } };
   // Replace the database contents with this authenticated full snapshot atomically.
   const deleteSnapshot = env.DB.prepare("DELETE FROM missions");
   await env.DB.batch([deleteSnapshot, ...statements]);
@@ -470,98 +482,76 @@ async function ingest(request, env) {
     console.warn("[Alerts] Failed during ingest:", (alertErr && alertErr.message) || alertErr);
   }
 
-  return json({ accepted: body.missions.length, collectedAt: now, alerts: alertsSummary });
-}
-const SESSION_COOKIE_NAME = "mr_session";
-const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
-
-function constantTimeEqual(a, b) {
-  const strA = String(a || "");
-  const strB = String(b || "");
-  const maxLen = Math.max(strA.length, strB.length);
-  let diff = strA.length ^ strB.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (strA.charCodeAt(i) || 0) ^ (strB.charCodeAt(i) || 0);
-  }
-  return diff === 0;
+  return { ok: true, status: 200, data: { accepted: body.missions.length, collectedAt: now, alerts: alertsSummary } };
 }
 
-function bytesToBase64Url(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+function resolveAllowedOwnerEmail(env) {
+  return String((env && env.ALLOWED_USER_EMAIL) || DEFAULT_ALLOWED_OWNER_EMAIL).trim().toLowerCase();
 }
 
-async function signSessionToken(secret, expSec) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode("mr-session:" + secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode("v1." + expSec));
-  return "v1." + expSec + "." + bytesToBase64Url(new Uint8Array(sigBuf));
+function resolveFirebaseProjectId(env) {
+  return String((env && env.FIREBASE_PROJECT_ID) || FIREBASE_WEB_CONFIG.projectId).trim();
 }
 
-function parseCookieValue(request, name) {
-  const raw = request.headers.get("cookie") || request.headers.get("Cookie") || "";
-  if (!raw) return "";
-  const parts = raw.split(";");
-  for (const part of parts) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    if (key === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
+function resolveAllowedGitHubRepo(env) {
+  return String((env && env.GITHUB_REPOSITORY) || DEFAULT_GITHUB_REPOSITORY).trim();
+}
+
+async function checkUserAuth(request, env) {
+  const allowedEmail = resolveAllowedOwnerEmail(env);
+  const projectId = resolveFirebaseProjectId(env);
+
+  const authHeader = request.headers.get("authorization") || request.headers.get("Authorization") || "";
+  const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
+  if (bearer) {
+    const res = await verifyFirebaseGoogleToken(bearer, { projectId, allowedEmail });
+    if (res.ok) {
+      return { method: "google-bearer", user: res.user };
     }
   }
-  return "";
-}
 
-function isSafeCookieMutationRequest(request) {
-  const method = String(request.method || "GET").toUpperCase();
-  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
-  if (request.headers.get("x-requested-with") === "MissionRadar") return true;
-  const origin = request.headers.get("origin");
-  if (!origin) return false;
-  try {
-    const originHost = new URL(origin).host.toLowerCase();
-    const expectedHost = String(request.headers.get("x-forwarded-host") || request.headers.get("host") || "").split(",")[0].trim().toLowerCase();
-    return Boolean(expectedHost && originHost === expectedHost);
-  } catch {
-    return false;
-  }
-}
-
-async function checkAuthMethod(request, env) {
-  const expected = String(env.INGEST_TOKEN || "").trim();
-  if (!expected) return null;
-  const auth = request.headers.get("authorization") || request.headers.get("Authorization") || "";
-  const bearer = auth.replace(/^Bearer\s+/i, "").trim();
-  if (bearer && constantTimeEqual(bearer, expected)) {
-    return "bearer";
-  }
   const cookieVal = parseCookieValue(request, SESSION_COOKIE_NAME);
-  if (!cookieVal) return null;
-  const match = cookieVal.match(/^v1\.(\d{10,13})\.([A-Za-z0-9_-]{20,128})$/);
-  if (!match) return null;
-  const expSec = Number(match[1]);
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(expSec) || expSec <= nowSec) return null;
-  const expectedCookie = await signSessionToken(expected, expSec);
-  if (!constantTimeEqual(cookieVal, expectedCookie)) return null;
-  if (!isSafeCookieMutationRequest(request)) return null;
-  return "cookie";
+  if (cookieVal) {
+    const secret = await getOrCreateSessionSigningSecret(env);
+    const cookieUser = await verifyUserSessionCookieValue(secret, cookieVal, allowedEmail);
+    if (cookieUser && isSafeCookieMutationRequest(request)) {
+      return { method: "cookie", user: cookieUser };
+    }
+  }
+
+  return null;
 }
 
 async function isAuthorized(request, env) {
-  return Boolean(await checkAuthMethod(request, env));
+  return Boolean(await checkUserAuth(request, env));
 }
 
-function buildSessionCookieHeader(value, maxAgeSeconds) {
-  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+async function ingest(request, env) {
+  const userAuth = await checkUserAuth(request, env);
+  if (!userAuth) {
+    const authHeader = request.headers.get("authorization") || request.headers.get("Authorization") || "";
+    const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
+    if (!bearer) return json({ error: "Unauthorized" }, 401);
+    const url = new URL(request.url);
+    const expectedAudiences = [
+      String((env && env.OIDC_AUDIENCE) || "").trim(),
+      url.origin,
+      "https://task-archive.weblocalis.workers.dev"
+    ].filter(Boolean);
+    const oidc = await verifyGitHubOidcToken(bearer, {
+      allowedRepository: resolveAllowedGitHubRepo(env),
+      expectedAudiences
+    });
+    if (!oidc) return json({ error: "Unauthorized" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Invalid JSON" }, 400);
+  }
+  const result = await ingestMissionsPayload(body, env);
+  return json(result.data, result.status);
 }
 
 function parseHHMMToMinutes(value) {
@@ -1140,20 +1130,39 @@ export default {
     const url = new URL(request.url);
     const pwaResponse = handlePwaRequest(url.pathname);
     if (pwaResponse) return pwaResponse;
-    if (url.pathname === "/api/session" && request.method === "GET") {
-      const method = await checkAuthMethod(request, env);
-      return json({ unlocked: Boolean(method), method: method || null });
+    if (url.pathname === "/firebase-applet-config.json" && request.method === "GET") {
+      return json(FIREBASE_WEB_CONFIG);
     }
-    if (url.pathname === "/api/session" && request.method === "POST") {
+    if (url.pathname === "/api/session" && request.method === "GET") {
+      const auth = await checkUserAuth(request, env);
+      return json({
+        unlocked: Boolean(auth),
+        method: auth ? auth.method : null,
+        user: auth ? auth.user : null,
+        provider: "google"
+      });
+    }
+    if (url.pathname === "/api/session/google" && request.method === "POST") {
       let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
-      const token = String(input && input.token || "").trim();
-      const expected = String(env.INGEST_TOKEN || "").trim();
-      if (!expected) return json({ error: "INGEST_TOKEN non configuré côté serveur." }, 503);
-      if (!token || !constantTimeEqual(token, expected)) return json({ error: "Unauthorized" }, 401);
+      const idToken = String((input && input.idToken) || "").trim();
+      if (!idToken) return json({ error: "Jeton Google manquant." }, 400);
+      const verification = await verifyFirebaseGoogleToken(idToken, {
+        projectId: resolveFirebaseProjectId(env),
+        allowedEmail: resolveAllowedOwnerEmail(env)
+      });
+      if (!verification.ok) {
+        return json({ error: verification.error || "Accès refusé." }, verification.status || 401);
+      }
       const expSec = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-      const cookieVal = await signSessionToken(expected, expSec);
+      const secret = await getOrCreateSessionSigningSecret(env);
+      const cookieVal = await signUserSessionCookieValue(secret, verification.user, expSec);
       return new Response(
-        JSON.stringify({ ok: true, unlocked: true, expiresAt: new Date(expSec * 1000).toISOString() }),
+        JSON.stringify({
+          ok: true,
+          unlocked: true,
+          user: verification.user,
+          expiresAt: new Date(expSec * 1000).toISOString()
+        }),
         {
           status: 200,
           headers: {
@@ -1165,7 +1174,7 @@ export default {
       );
     }
     if (url.pathname === "/api/session/logout" && request.method === "POST") {
-      return new Response(JSON.stringify({ ok: true, unlocked: false }), {
+      return new Response(JSON.stringify({ ok: true, unlocked: false, user: null }), {
         status: 200,
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -1174,19 +1183,27 @@ export default {
         }
       });
     }
+    if (url.pathname === "/api/health") return json({ status: "ok", service: "Mission Radar Cloud" });
+    if (url.pathname === "/api/ingest" && request.method === "POST") return ingest(request, env);
+    if (url.pathname === "/") return new Response(DASHBOARD, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+
     if (url.pathname === "/api/monthly-summary" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       return json(await buildMonthlySummaryPayload(env, new Date()));
     }
     if (url.pathname === "/api/automation/status" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       return json(await buildAutomationStatusPayload(env));
     }
     if (url.pathname === "/api/itinerary" || url.pathname.startsWith("/api/itinerary/")) {
       return handleItineraryRequest(request, env, url);
     }
     if (url.pathname === "/api/settings" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       return json({ settings: await getSettings(env), channelsConfigured: getAlertChannelStatus(env) });
     }
     if (url.pathname === "/api/settings" && request.method === "POST") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
       let settings; try { settings = validateSettings(input); } catch (error) { return json({ error: error.message }, 400); }
       await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
@@ -1273,6 +1290,7 @@ export default {
       return json({ alerts: results, channelsConfigured: getAlertChannelStatus(env) });
     }
     if (url.pathname === "/api/recalculate" && request.method === "POST") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const settings = await getSettings(env), cache = new Map();
       const { results = [] } = await env.DB.prepare("SELECT task_id, payload FROM missions LIMIT 200").all();
       const statements = await mapWithConcurrency(results, GEO_CONCURRENCY, async row => {
@@ -1283,8 +1301,8 @@ export default {
       if (statements.length) await env.DB.batch(statements);
       return json({ recalculated: statements.length });
     }
-    if (url.pathname === "/api/health") return json({ status: "ok", service: "Mission Radar Cloud" });
     if (url.pathname === "/api/missions" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const [{ results = [] }, trackingMap] = await Promise.all([
         env.DB.prepare("SELECT payload, updated_at FROM missions ORDER BY updated_at DESC LIMIT 200").all(),
         loadMissionTrackingMap(env)
@@ -1305,6 +1323,7 @@ export default {
     }
     const trackingMatch = url.pathname.match(/^\/api\/missions\/([A-Za-z0-9._-]{1,128})\/tracking$/);
     if (trackingMatch && (request.method === "PUT" || request.method === "POST")) {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const taskId = decodeURIComponent(trackingMatch[1]);
       let input; try { input = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
       const rawStatus = input.status !== undefined ? String(input.status).trim() : null;
@@ -1325,15 +1344,15 @@ export default {
       return json({ taskId, trackingStatus: status, trackingNote: note, trackingUpdatedAt: now });
     }
     if (url.pathname === "/api/runs" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const { results = [] } = await env.DB.prepare("SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 30").all();
       return json({ runs: results });
     }
     if (url.pathname === "/api/sync-remote" && (request.method === "POST" || request.method === "GET")) {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       const countRow = await env.DB.prepare("SELECT COUNT(*) AS count FROM missions").first();
       return json({ success: true, count: Number(countRow && countRow.count ? countRow.count : 0), source: "d1" });
     }
-    if (url.pathname === "/api/ingest" && request.method === "POST") return ingest(request, env);
-    if (url.pathname === "/") return new Response(DASHBOARD, { headers: { "content-type": "text/html; charset=utf-8" } });
     return json({ error: "Not found" }, 404);
   },
   async scheduled(event, env, ctx) {
@@ -1451,7 +1470,7 @@ export default {
 
     const slots = (env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00").split(",").map((s) => s.trim());
     if (!slots.includes(time)) return;
-    if (!env.COLLECTOR_URL || !env.INGEST_TOKEN) {
+    if (!env.COLLECTOR_URL) {
       await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)").bind("scheduled:collector-not-configured", 0, nowDate.toISOString()).run();
       return;
     }
@@ -1462,13 +1481,12 @@ export default {
         const response = await fetch(env.COLLECTOR_URL, {
           method: "POST",
           signal: controller.signal,
-          headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" },
+          headers: { "content-type": "application/json" },
           body: JSON.stringify({ trigger: `scheduled ${time}`, scheduledAt: nowDate.toISOString() })
         });
         if (!response.ok) throw new Error(`Collector HTTP ${response.status}`);
-        const payload = await response.text();
-        const internal = new Request("https://mission-radar.internal/api/ingest", { method: "POST", headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" }, body: payload });
-        const result = await ingest(internal, env);
+        const payload = await response.json();
+        const result = await ingestMissionsPayload(payload, env);
         if (!result.ok) throw new Error(`Ingest HTTP ${result.status}`);
       } catch (err) {
         const reason = err && (err.cause && err.cause.code || err.message || err.name);

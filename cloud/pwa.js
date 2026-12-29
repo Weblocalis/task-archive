@@ -38,8 +38,8 @@ export const MANIFEST_DATA = {
 };
 
 export const SERVICE_WORKER_JS = [
-  "const SHELL_CACHE = 'mr-shell-v1';",
-  "const API_CACHE = 'mr-api-v1';",
+  "const SHELL_CACHE = 'mr-shell-v2';",
+  "const API_CACHE = 'mr-api-v2';",
   "const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png'];",
   "const CACHEABLE_API = ['/api/missions', '/api/runs', '/api/settings', '/api/automation/status', '/api/monthly-summary'];",
   "",

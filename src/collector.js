@@ -497,9 +497,37 @@ export async function captureMhtml(context, page, targetPath) {
   return targetPath;
 }
 
-export async function pushToIngestApi(ingestUrl, ingestToken, trigger, missions) {
+export async function getGitHubOidcToken(audience) {
+  const reqUrl = String(process.env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
+  const reqToken = String(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+  if (!reqUrl || !reqToken) return "";
+
+  const url = new URL(reqUrl);
+  if (audience) url.searchParams.set("audience", audience);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(url.href, {
+      headers: {
+        authorization: `Bearer ${reqToken}`,
+        accept: "application/json"
+      },
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      throw new Error(`OIDC HTTP ${response.status}`);
+    }
+    const data = await response.json();
+    return String((data && data.value) || "").trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function pushToIngestApi(ingestUrl, bearerToken, trigger, missions) {
   if (!ingestUrl) return { skipped: true, reason: "no-ingest-url" };
-  if (!ingestToken) return { skipped: true, reason: "no-ingest-token" };
+  if (!bearerToken) return { skipped: true, reason: "no-oidc-token" };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
@@ -508,7 +536,7 @@ export async function pushToIngestApi(ingestUrl, ingestToken, trigger, missions)
       method: "POST",
       signal: controller.signal,
       headers: {
-        authorization: `Bearer ${ingestToken}`,
+        authorization: `Bearer ${bearerToken}`,
         "content-type": "application/json"
       },
       body: JSON.stringify({ trigger, snapshot: true, missions })
@@ -560,7 +588,6 @@ export async function collectPortalMissions(config, options = {}) {
   const saveTaskMht = options.saveTaskMht ?? config.saveTaskMht ?? false;
   const headless = options.headless ?? config.headless ?? true;
   const ephemeral = options.ephemeralContext ?? config.ephemeralContext ?? false;
-  const ingestToken = options.ingestToken ?? process.env.INGEST_TOKEN ?? "";
   const ingestUrl = options.ingestUrl ?? config.ingestUrl ?? "";
   const boardUrl = config.portalUrl;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -711,13 +738,22 @@ export async function collectPortalMissions(config, options = {}) {
 
     let ingestStatus = { skipped: true, reason: "not-configured" };
     if (options.pushToIngest !== false && ingestUrl) {
-      if (!ingestToken) {
-        ingestStatus = { skipped: true, reason: "no-ingest-token" };
-        console.error(`[Ingestion] Ignorée : INGEST_TOKEN manquant pour ${ingestUrl}`);
+      let bearerToken = String(options.bearerToken || options.oidcToken || "").trim();
+      if (!bearerToken) {
+        try {
+          const audience = new URL(ingestUrl).origin;
+          bearerToken = await getGitHubOidcToken(audience);
+        } catch (oidcErr) {
+          console.error(`[Ingestion] Échec obtention OIDC GitHub : ${oidcErr.message}`);
+        }
+      }
+      if (!bearerToken) {
+        ingestStatus = { skipped: true, reason: "no-oidc-token" };
+        console.error(`[Ingestion] Ignorée : jeton OIDC GitHub indisponible pour ${ingestUrl}`);
       } else {
         try {
           // Send an explicit full snapshot, including an authenticated empty board.
-          ingestStatus = await pushToIngestApi(ingestUrl, ingestToken, trigger, missions);
+          ingestStatus = await pushToIngestApi(ingestUrl, bearerToken, trigger, missions);
           console.log(`[Ingestion] Snapshot synchronisé : ${ingestStatus.result?.accepted ?? missions.length} mission(s) disponibles.`);
         } catch (err) {
           ingestStatus = { skipped: false, error: err.message };

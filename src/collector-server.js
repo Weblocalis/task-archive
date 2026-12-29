@@ -1,9 +1,17 @@
 import http from "node:http";
 import { collectPortalMissions, loadCollectorConfig } from "./collector.js";
+import { verifyFirebaseGoogleToken, verifyGitHubOidcToken } from "../cloud/auth.js";
+import {
+  DEFAULT_ALLOWED_OWNER_EMAIL,
+  DEFAULT_GITHUB_REPOSITORY,
+  FIREBASE_WEB_CONFIG
+} from "../cloud/firebase-config.js";
 
 const PORT = Number(process.env.COLLECTOR_PORT) || 8787;
 const HOST = process.env.COLLECTOR_HOST || "0.0.0.0";
-const INGEST_TOKEN = String(process.env.INGEST_TOKEN || "").trim();
+const ALLOWED_EMAIL = String(process.env.ALLOWED_USER_EMAIL || DEFAULT_ALLOWED_OWNER_EMAIL).trim().toLowerCase();
+const ALLOWED_REPO = String(process.env.GITHUB_REPOSITORY || DEFAULT_GITHUB_REPOSITORY).trim();
+const FIREBASE_PROJECT_ID = String(process.env.FIREBASE_PROJECT_ID || FIREBASE_WEB_CONFIG.projectId).trim();
 
 function sendJson(res, status, data) {
   res.statusCode = status;
@@ -24,6 +32,27 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+async function isAuthorizedCollectorRequest(req) {
+  const auth = String(req.headers.authorization || "");
+  const bearer = auth.replace(/^Bearer\s+/i, "").trim();
+  if (!bearer) return false;
+  const googleAuth = await verifyFirebaseGoogleToken(bearer, {
+    projectId: FIREBASE_PROJECT_ID,
+    allowedEmail: ALLOWED_EMAIL
+  });
+  if (googleAuth.ok) return true;
+  const expectedAudiences = [
+    String(process.env.OIDC_AUDIENCE || "").trim(),
+    `https://${req.headers.host || "localhost"}`,
+    "https://task-archive.weblocalis.workers.dev"
+  ].filter(Boolean);
+  const oidc = await verifyGitHubOidcToken(bearer, {
+    allowedRepository: ALLOWED_REPO,
+    expectedAudiences
+  });
+  return Boolean(oidc);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
@@ -32,12 +61,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((url.pathname === "/" || url.pathname === "/collect") && req.method === "POST") {
-    if (!INGEST_TOKEN) {
-      return sendJson(res, 503, { error: "INGEST_TOKEN non configuré sur le collecteur" });
-    }
-    const auth = String(req.headers.authorization || "");
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== INGEST_TOKEN) {
+    if (!(await isAuthorizedCollectorRequest(req))) {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
 
@@ -79,7 +103,4 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Mission Radar Collector listening on http://${HOST}:${PORT}`);
-  if (!INGEST_TOKEN) {
-    console.warn("Attention: INGEST_TOKEN n'est pas défini — les requêtes POST /collect seront refusées.");
-  }
 });

@@ -99,7 +99,9 @@ class D1Database {
 
 const env = {
   DB: new D1Database(sqliteDb),
-  INGEST_TOKEN: process.env.INGEST_TOKEN || "",
+  ALLOWED_USER_EMAIL: process.env.ALLOWED_USER_EMAIL || "abdelhakmharzi@gmail.com",
+  GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY || "Weblocalis/task-archive",
+  FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || "",
   HOME_POSTCODE: process.env.HOME_POSTCODE || "17000",
   COLLECTION_SLOTS: process.env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00",
   COLLECTOR_URL: process.env.COLLECTOR_URL || ""
@@ -107,9 +109,10 @@ const env = {
 
 const REMOTE_WORKER_URL = process.env.REMOTE_WORKER_URL || "https://task-archive.weblocalis.workers.dev";
 
-async function syncWithRemoteWorker() {
+async function syncWithRemoteWorker(authHeader = "") {
   try {
-    const res = await fetch(`${REMOTE_WORKER_URL}/api/missions`);
+    const remoteHeaders = authHeader ? { authorization: authHeader } : {};
+    const res = await fetch(`${REMOTE_WORKER_URL}/api/missions`, { headers: remoteHeaders });
     if (!res.ok) return { success: false, error: `HTTP ${res.status}` };
     const data = await res.json();
     if (Array.isArray(data.missions) && data.missions.length > 0) {
@@ -118,7 +121,7 @@ async function syncWithRemoteWorker() {
         insertStmt.run(m.taskId, JSON.stringify(m), m.updatedAt || new Date().toISOString());
       }
     }
-    const runsRes = await fetch(`${REMOTE_WORKER_URL}/api/runs`);
+    const runsRes = await fetch(`${REMOTE_WORKER_URL}/api/runs`, { headers: remoteHeaders });
     if (runsRes.ok) {
       const runsData = await runsRes.json();
       if (Array.isArray(runsData.runs) && runsData.runs.length > 0) {
@@ -129,7 +132,7 @@ async function syncWithRemoteWorker() {
         }
       }
     }
-    const setRes = await fetch(`${REMOTE_WORKER_URL}/api/settings`);
+    const setRes = await fetch(`${REMOTE_WORKER_URL}/api/settings`, { headers: remoteHeaders });
     if (setRes.ok) {
       const setData = await setRes.json();
       if (setData.settings) {
@@ -139,11 +142,11 @@ async function syncWithRemoteWorker() {
       }
     }
 
-    // Sync validated itinerary interventions when INGEST_TOKEN is configured
+    // Sync validated itinerary interventions using the signed-in Google Bearer token
     let itinCount = 0;
-    if (env.INGEST_TOKEN) {
+    if (authHeader) {
       const itinRes = await fetch(`${REMOTE_WORKER_URL}/api/itinerary`, {
-        headers: { authorization: `Bearer ${env.INGEST_TOKEN}` }
+        headers: remoteHeaders
       });
       if (itinRes.ok) {
         const itinData = await itinRes.json();
@@ -208,17 +211,25 @@ async function syncWithRemoteWorker() {
   }
 }
 
-// Initial automatic synchronization from the remote Cloudflare Worker
-syncWithRemoteWorker().catch(() => {});
-
 const server = http.createServer(async (req, res) => {
   try {
     const host = req.headers.host || "localhost:3000";
     const url = new URL(req.url || "/", `http://${host}`);
 
     if (url.pathname === "/api/sync-remote" && (req.method === "POST" || req.method === "GET")) {
-      const result = await syncWithRemoteWorker();
-      res.statusCode = 200;
+      const authHeaders = new Headers();
+      if (req.headers.cookie) authHeaders.set("cookie", String(req.headers.cookie));
+      if (req.headers.authorization) authHeaders.set("authorization", String(req.headers.authorization));
+      const sessionRes = await worker.fetch(new Request(`http://${host}/api/session`, { headers: authHeaders }), env);
+      const sessionData = await sessionRes.json().catch(() => ({}));
+      if (!sessionData || !sessionData.unlocked) {
+        res.statusCode = 401;
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+      const result = await syncWithRemoteWorker(String(req.headers.authorization || ""));
+      res.statusCode = result.success ? 200 : 502;
       res.setHeader("content-type", "application/json; charset=utf-8");
       res.end(JSON.stringify(result));
       return;

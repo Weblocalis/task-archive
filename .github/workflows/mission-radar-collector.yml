@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: mission-radar-collector
@@ -79,21 +80,12 @@ jobs:
         if: steps.slot.outputs.run == 'true'
         env:
           HAS_PORTAL_EMAIL: ${{ secrets.PORTAL_EMAIL != '' }}
-          HAS_INGEST_TOKEN: ${{ secrets.INGEST_TOKEN != '' }}
         run: |
-          MISSING=0
           if [ "$HAS_PORTAL_EMAIL" != "true" ]; then
             echo "::error::Secret GitHub manquant : PORTAL_EMAIL"
-            MISSING=1
-          fi
-          if [ "$HAS_INGEST_TOKEN" != "true" ]; then
-            echo "::error::Secret GitHub manquant : INGEST_TOKEN"
-            MISSING=1
-          fi
-          if [ "$MISSING" -ne 0 ]; then
             exit 1
           fi
-          echo "[Config] Secrets requis présents."
+          echo "[Config] Secret PORTAL_EMAIL présent (ingestion authentifiée via OIDC GitHub)."
 
       - name: Installer les dépendances npm
         if: steps.slot.outputs.run == 'true'
@@ -120,7 +112,6 @@ jobs:
         if: steps.slot.outputs.run == 'true'
         env:
           PORTAL_EMAIL: ${{ secrets.PORTAL_EMAIL }}
-          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
           INGEST_URL: ${{ vars.INGEST_URL || 'https://task-archive.weblocalis.workers.dev/api/ingest' }}
           PORTAL_URL: ${{ vars.PORTAL_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board' }}
           PORTAL_WELCOME_URL: ${{ vars.PORTAL_WELCOME_URL || 'https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome' }}

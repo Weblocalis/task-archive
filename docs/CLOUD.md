@@ -2,7 +2,7 @@
 
 ## Ce qui est livré dans ce scaffold
 
-- Worker Cloudflare: tableau web responsive, API de consultation, endpoint d'ingestion sécurisé par Bearer token.
+- Worker Cloudflare: tableau web responsive, API protégée par session Google personnelle (Firebase Auth) et ingestion OIDC GitHub Actions.
 - D1: stockage des missions et historique de collecte.
 - Cron toutes les 15 minutes avec garde horaire **Europe/Paris** pour les créneaux 08:00, 09:00, 10:00, 14:00, 16:00 et 18:00.
 - La collecte déclenchée par cron passe par un service collecteur externe configuré via `COLLECTOR_URL`; aucun automatisme n'accepte les missions.
@@ -11,12 +11,13 @@
 
 1. Créer une base D1 Cloudflare nommée `mission-radar`, puis remplacer `database_id` dans `wrangler.jsonc`.
 2. Appliquer le schéma: `npx wrangler d1 migrations apply mission-radar --remote`.
-3. Définir les secrets: `npx wrangler secret put INGEST_TOKEN` et (si collecteur activé) `npx wrangler secret put COLLECTOR_URL`.
-4. Déployer: `npx wrangler deploy`.
+3. Définir les variables dans `wrangler.jsonc`: `ALLOWED_USER_EMAIL` (compte Google autorisé) et `GITHUB_REPOSITORY` (dépôt GitHub OIDC autorisé).
+4. Dans Firebase Console → Authentication → Settings → Authorized domains, autoriser le domaine Workers (`task-archive.weblocalis.workers.dev`).
+5. Déployer: `npx wrangler deploy`.
 
 ## Import des missions depuis un MHT
 
-Le dashboard accepte les fichiers `.mht` / `.mhtml` enregistrés manuellement depuis le portail TaskRabbit. L'extraction HTML/MIME s'effectue dans le navigateur : identifiant TaskRabbit (`taskid`), titre, URL, date, durée, montant, code postal, région et texte brut de la fiche. Les missions extraites remplissent automatiquement le JSON d'aperçu ; l'utilisateur vérifie puis lance l'import sécurisé `/api/ingest` avec le Bearer token `INGEST_TOKEN`. Le token n'est pas stocké dans le navigateur et le champ est vidé après import réussi.
+Le dashboard accepte les fichiers `.mht` / `.mhtml` enregistrés manuellement depuis le portail TaskRabbit. L'extraction HTML/MIME s'effectue dans le navigateur : identifiant TaskRabbit (`taskid`), titre, URL, date, durée, montant, code postal, région et texte brut de la fiche. Les missions extraites remplissent automatiquement le JSON d'aperçu ; l'utilisateur connecté avec son compte Google vérifie puis lance l'import sécurisé `/api/ingest`.
 
 L'import MHT ne télécharge pas automatiquement les pages du portail : il analyse les fichiers MHT que l'utilisateur fournit. Le Worker cron ne collecte pas les données TaskRabbit sans collecteur externe configuré.
 

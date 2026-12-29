@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync, createSign } from "node:crypto";
 import { extractMissions } from "../src/mission-extractor.js";
 import { haversineKm, scoreMission } from "../src/scoring.js";
 import { inspectBoardState, tryEmailOnlyLogin } from "../src/collector.js";
 import { computeMissionMetrics, validateSettings } from "../cloud/worker.js";
+import { seedJwksCache, FIREBASE_JWKS_URL, GITHUB_JWKS_URL } from "../cloud/auth.js";
+import { FIREBASE_WEB_CONFIG } from "../cloud/firebase-config.js";
 
 test("extracts date, duration, amount and postcode from an individual portal card", () => {
   const missions = extractMissions([{
@@ -316,7 +319,83 @@ function makeMockRouter(overrides = null) {
   };
 }
 
-function makeInMemoryEnv(token = "test-secret-token") {
+const TEST_KID = "test-kid-1";
+const { privateKey: TEST_PRIVATE_KEY, publicKey: TEST_PUBLIC_KEY } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_PUBLIC_JWK = { ...TEST_PUBLIC_KEY.export({ format: "jwk" }), kid: TEST_KID, alg: "RS256", use: "sig" };
+
+function ensureTestJwksSeeded() {
+  const jwks = { keys: [TEST_PUBLIC_JWK] };
+  seedJwksCache(FIREBASE_JWKS_URL, jwks, 86400);
+  seedJwksCache(GITHUB_JWKS_URL, jwks, 86400);
+}
+ensureTestJwksSeeded();
+
+function toB64Url(input) {
+  return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function signTestRs256Jwt(payload, kid = TEST_KID) {
+  ensureTestJwksSeeded();
+  const headerB64 = toB64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid }));
+  const payloadB64 = toB64Url(JSON.stringify(payload));
+  const signer = createSign("RSA-SHA256");
+  signer.update(`${headerB64}.${payloadB64}`);
+  signer.end();
+  const sigB64 = toB64Url(signer.sign(TEST_PRIVATE_KEY));
+  return `${headerB64}.${payloadB64}.${sigB64}`;
+}
+
+function makeTestFirebaseJwt(overrides = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const projectId = FIREBASE_WEB_CONFIG.projectId;
+  return signTestRs256Jwt({
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    sub: "uid-owner-1",
+    email: "abdelhakmharzi@gmail.com",
+    email_verified: true,
+    name: "Abdelhak",
+    auth_time: now - 30,
+    iat: now - 30,
+    exp: now + 3600,
+    firebase: { sign_in_provider: "google.com" },
+    ...overrides
+  });
+}
+
+function makeTestGitHubOidcJwt(overrides = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const repository = overrides.repository || "Weblocalis/task-archive";
+  return signTestRs256Jwt({
+    iss: "https://token.actions.githubusercontent.com",
+    aud: "https://local",
+    sub: `repo:${repository}:ref:refs/heads/main`,
+    repository,
+    actor: "Weblocalis",
+    workflow: "Mission Radar Collector",
+    ref: "refs/heads/main",
+    iat: now - 10,
+    nbf: now - 10,
+    exp: now + 600,
+    ...overrides
+  });
+}
+
+function makeUserHeaders(extra = {}, jwtOverrides = {}) {
+  return {
+    authorization: `Bearer ${makeTestFirebaseJwt(jwtOverrides)}`,
+    ...extra
+  };
+}
+
+function makeOidcHeaders(extra = {}, jwtOverrides = {}) {
+  return {
+    authorization: `Bearer ${makeTestGitHubOidcJwt(jwtOverrides)}`,
+    ...extra
+  };
+}
+
+function makeInMemoryEnv() {
   const db = new DatabaseSync(":memory:");
   for (const file of fs.readdirSync(path.resolve("cloud/migrations")).filter((f) => f.endsWith(".sql")).sort()) {
     db.exec(fs.readFileSync(path.resolve("cloud/migrations", file), "utf8"));
@@ -353,7 +432,13 @@ function makeInMemoryEnv(token = "test-secret-token") {
     },
     async exec(sql) { return db.exec(sql); }
   };
-  return { DB: wrapper, INGEST_TOKEN: token, HOME_POSTCODE: "45000" };
+  return {
+    DB: wrapper,
+    ALLOWED_USER_EMAIL: "abdelhakmharzi@gmail.com",
+    GITHUB_REPOSITORY: "Weblocalis/task-archive",
+    FIREBASE_PROJECT_ID: FIREBASE_WEB_CONFIG.projectId,
+    HOME_POSTCODE: "45000"
+  };
 }
 
 test("itinerary #1: chains two successive missions across two cities (Dompierre → Saint-Palais)", async () => {
@@ -597,8 +682,8 @@ test("itinerary #9: ignores cancelled missions as origin, conflict, and totals",
 });
 
 test("itinerary #10 & #11: updating address or date/time via worker API recalculates legs & order", async () => {
-  const env = makeInMemoryEnv("secret-123");
-  const auth = { authorization: "Bearer secret-123", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     if (String(url).includes("router.project-osrm.org")) {
@@ -672,7 +757,7 @@ test("itinerary #13: preserves out-of-radius missions during candidate evaluatio
 });
 
 test("itinerary #14: enforces auth (401) and keeps steps, legs, and summary coherent", async () => {
-  const env = makeInMemoryEnv("super-token");
+  const env = makeInMemoryEnv();
   const unauth = await worker.fetch(new Request("https://local/api/itinerary"), env);
   assert.equal(unauth.status, 401);
 
@@ -684,7 +769,7 @@ test("itinerary #14: enforces auth (401) and keeps steps, legs, and summary cohe
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ routes: [{ distance: 80000, duration: 4800 }] }), { status: 200 });
   try {
-    const auth = { authorization: "Bearer super-token", "content-type": "application/json" };
+    const auth = makeUserHeaders({ "content-type": "application/json" });
     await worker.fetch(new Request("https://local/api/itinerary/interventions", {
       method: "POST", headers: auth,
       body: JSON.stringify({ title: "A", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" })
@@ -740,8 +825,8 @@ test("simplified address: detects unambiguous vs ambiguous geocoding results", (
 });
 
 test("simplified form API: saves Valérie with pasted full address, handles accents, and refuses to mark ambiguous address as verified", async () => {
-  const env = makeInMemoryEnv("mobile-tok");
-  const auth = { authorization: "Bearer mobile-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const s = String(url);
@@ -895,7 +980,7 @@ test("gps map: fetchOsrmRoute sends User-Agent, requests full GeoJSON road geome
 });
 
 test("gps map: getRouteLeg stores and retrieves geometry_json in D1, upgrades legacy rows, and retries missing_geometry", async () => {
-  const env = makeInMemoryEnv("gps-tok");
+  const env = makeInMemoryEnv();
   // Simulate pre-GPS route_cache without geometry_json / routing_status / error_message columns
   await env.DB.exec("DROP TABLE route_cache");
   await env.DB.exec(
@@ -958,7 +1043,7 @@ test("gps map: getRouteLeg stores and retrieves geometry_json in D1, upgrades le
 });
 
 test("gps map: OSRM primary failure falls back to secondary endpoint, and expired error cache recovers automatically", async () => {
-  const env = { ...makeInMemoryEnv("fb-tok"), ROUTING_FALLBACK_URL: "https://fallback.example.test", ESTIMATE_RETRY_COOLDOWN_MS: 30000 };
+  const env = { ...makeInMemoryEnv(), ROUTING_FALLBACK_URL: "https://fallback.example.test", ESTIMATE_RETRY_COOLDOWN_MS: 30000 };
   const origFetch = globalThis.fetch;
   let phase = "primary_down_fallback_ok";
   const seenUrls = [];
@@ -1062,8 +1147,8 @@ test("gps map: handles invalid HTTP/JSON responses, AbortController timeout, and
 });
 
 test("gps map: POST /api/itinerary/legs/:id/retry requires auth, retries only target leg, and keeps other legs cached", async () => {
-  const env = makeInMemoryEnv("retry-secret");
-  const auth = { authorization: "Bearer retry-secret", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
 
   // Unauthenticated must be 401
   const unauth = await worker.fetch(new Request("https://local/api/itinerary/legs/any-id/retry", { method: "POST" }), env);
@@ -1181,8 +1266,8 @@ test("gps map: dashboard ships valid JS, no straight-line fallback, retry button
   assert.ok(DASHBOARD.includes("Tout voir"));
   assert.ok(DASHBOARD.includes("overflow-wrap: anywhere"));
   assert.ok(DASHBOARD.includes("n’est pas un guidage vocal GPS en temps réel"));
-  // Must not persist INGEST_TOKEN in browser storage
-  assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
+  assert.ok(!DASHBOARD.includes("INGEST_TOKEN"), "dashboard must not mention INGEST_TOKEN");
+  assert.ok(!m[1].includes("itineraryToken"), "dashboard must not use itineraryToken");
 });
 
 test("alerts: selectQualifyingMissionAlerts filters by nomadic itinerary score + alertMinHourlyEUR and skips seen/excluded", async () => {
@@ -1311,15 +1396,16 @@ test("alerts: dispatchAlertNotification formats Telegram HTML and sends Webhook 
 
 test("alerts worker: /api/settings hides secrets, /api/alerts/* require auth, and /api/ingest alerts only once per new mission", async () => {
   const env = {
-    ...makeInMemoryEnv("ingest-tok"),
+    ...makeInMemoryEnv(),
     TELEGRAM_BOT_TOKEN: "super-secret-tg-bot",
     TELEGRAM_CHAT_ID: "555111",
     ALERT_WEBHOOK_URL: ""
   };
-  const auth = { authorization: "Bearer ingest-tok", "content-type": "application/json" };
+  const auth = makeUserHeaders({ "content-type": "application/json" });
 
-  // 1. /api/settings reports channel booleans but never secret values
-  const sRes = await worker.fetch(new Request("https://local/api/settings"), env);
+  // 1. /api/settings requires Google auth and reports channel booleans without exposing secret values
+  assert.equal((await worker.fetch(new Request("https://local/api/settings"), env)).status, 401);
+  const sRes = await worker.fetch(new Request("https://local/api/settings", { headers: auth }), env);
   assert.equal(sRes.status, 200);
   const sText = await sRes.text();
   assert.ok(!sText.includes("super-secret-tg-bot"));
@@ -1547,8 +1633,8 @@ test("audit: explicit exclusionReason & missingFields on insufficient-data missi
   assert.equal(noCp.rankLabel, "Données insuffisantes");
   assert.deepEqual(noCp.missingFields, ["code postal"]);
 
-  const env = makeInMemoryEnv("audit-tok");
-  const auth = { authorization: "Bearer audit-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   const ing = await worker.fetch(new Request("https://local/api/ingest", {
     method: "POST",
     headers: auth,
@@ -1561,7 +1647,7 @@ test("audit: explicit exclusionReason & missingFields on insufficient-data missi
     })
   }), env);
   assert.equal(ing.status, 200);
-  const { missions } = await (await worker.fetch(new Request("https://local/api/missions"), env)).json();
+  const { missions } = await (await worker.fetch(new Request("https://local/api/missions", { headers: auth }), env)).json();
   const savedMissing = missions.find((m) => m.taskId === "miss-pay");
   assert.equal(savedMissing.rankLabel, "Données insuffisantes");
   assert.ok(savedMissing.exclusionReason.includes("Rémunération"));
@@ -1721,8 +1807,8 @@ test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or e
 });
 
 test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR missions stay intact", async () => {
-  const env = makeInMemoryEnv("min30-tok");
-  const auth = { authorization: "Bearer min30-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
 
   // Pre-existing accepted intervention at 25 EUR must remain completely untouched
   const acceptedRes = await worker.fetch(new Request("https://local/api/itinerary/interventions", {
@@ -1756,7 +1842,7 @@ test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR
   assert.equal(ingRes.status, 200);
 
   // Stored D1 rows keep original amounts intact while marking < 30 EUR excluded
-  const { missions } = await (await worker.fetch(new Request("https://local/api/missions"), env)).json();
+  const { missions } = await (await worker.fetch(new Request("https://local/api/missions", { headers: auth }), env)).json();
   assert.equal(missions.length, 4);
   const stored29 = missions.find((m) => m.taskId === "m-29");
   const stored2999 = missions.find((m) => m.taskId === "m-2999");
@@ -1827,8 +1913,8 @@ test("mobile-ui: optimizes touch targets, 16px mobile inputs, 2x2 itinerary metr
 });
 
 test("field-tracking: saves status/note per taskId, merges into GET /api/missions, validates status, and skips ignored missions in alerts", async () => {
-  const env = makeInMemoryEnv("track-tok");
-  const auth = { authorization: "Bearer track-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
 
   await worker.fetch(new Request("https://local/api/ingest", {
     method: "POST",
@@ -1845,7 +1931,7 @@ test("field-tracking: saves status/note per taskId, merges into GET /api/mission
   // Invalid tracking status rejected cleanly
   const badRes = await worker.fetch(new Request("https://local/api/missions/t-track-1/tracking", {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ status: "invalide" })
   }), env);
   assert.equal(badRes.status, 400);
@@ -1853,18 +1939,18 @@ test("field-tracking: saves status/note per taskId, merges into GET /api/mission
   // Save a_suivre + note on t-track-1 and ignoree on t-track-2
   const ok1 = await worker.fetch(new Request("https://local/api/missions/t-track-1/tracking", {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ status: "a_suivre", note: "Prévoir perceuse" })
   }), env);
   assert.equal(ok1.status, 200);
   const ok2 = await worker.fetch(new Request("https://local/api/missions/t-track-2/tracking", {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ status: "ignoree" })
   }), env);
   assert.equal(ok2.status, 200);
 
-  const { missions } = await (await worker.fetch(new Request("https://local/api/missions"), env)).json();
+  const { missions } = await (await worker.fetch(new Request("https://local/api/missions", { headers: auth }), env)).json();
   const m1 = missions.find((m) => m.taskId === "t-track-1");
   const m2 = missions.find((m) => m.taskId === "t-track-2");
   assert.equal(m1.trackingStatus, "a_suivre");
@@ -1930,7 +2016,7 @@ test("alerts-digest: formats morning summary, enforces auth on POST /api/alerts/
   assert.ok(html.includes("Google Maps"));
   assert.ok(html.includes("Waze"));
 
-  const env = makeInMemoryEnv("digest-tok");
+  const env = makeInMemoryEnv();
   env.TELEGRAM_BOT_TOKEN = "fake-bot";
   env.TELEGRAM_CHAT_ID = "12345";
 
@@ -1950,7 +2036,7 @@ test("alerts-digest: formats morning summary, enforces auth on POST /api/alerts/
   try {
     const res = await worker.fetch(new Request("https://local/api/alerts/digest", {
       method: "POST",
-      headers: { authorization: "Bearer digest-tok" }
+      headers: makeUserHeaders()
     }), env);
     assert.equal(res.status, 200);
     const data = await res.json();
@@ -1994,7 +2080,7 @@ test("field-ui: dashboard ships field home, conflict banners, impact modal, trac
 });
 
 test("pwa: manifest, service worker, SVG and valid PNG icons are served from worker", async () => {
-  const env = makeInMemoryEnv("pwa-tok");
+  const env = makeInMemoryEnv();
 
   const manRes = await worker.fetch(new Request("https://local/manifest.webmanifest"), env);
   assert.equal(manRes.status, 200);
@@ -2023,28 +2109,60 @@ test("pwa: manifest, service worker, SVG and valid PNG icons are served from wor
   }
 });
 
-test("mobile-session: HttpOnly cookie unlocks itinerary & alerts safely, enforces CSRF, logs out, and keeps /api/ingest Bearer-only", async () => {
-  const env = makeInMemoryEnv("sess-secret-123");
+test("google-auth-and-oidc: enforces single-owner Google login, locks all personal routes, validates GitHub OIDC, and enforces CSRF", async () => {
+  const env = makeInMemoryEnv();
 
-  // Initially locked
+  // Public Firebase web config served cleanly
+  const fbRes = await worker.fetch(new Request("https://local/firebase-applet-config.json"), env);
+  assert.equal(fbRes.status, 200);
+  const fbJson = await fbRes.json();
+  assert.equal(fbJson.projectId, "valid-vortex-5c62s");
+
+  // Initially locked & all personal endpoints return 401 without auth
   const initStatus = await (await worker.fetch(new Request("https://local/api/session"), env)).json();
   assert.equal(initStatus.unlocked, false);
+  for (const pathUrl of ["/api/missions", "/api/runs", "/api/settings", "/api/monthly-summary", "/api/automation/status", "/api/itinerary", "/api/alerts/history"]) {
+    const r = await worker.fetch(new Request("https://local" + pathUrl), env);
+    assert.equal(r.status, 401, `${pathUrl} must require Google auth`);
+  }
 
-  // Wrong token refused
-  const badLogin = await worker.fetch(new Request("https://local/api/session", {
+  // Invalid Google JWT rejected (401)
+  const badLogin = await worker.fetch(new Request("https://local/api/session/google", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token: "wrong" })
+    body: JSON.stringify({ idToken: "not-a-jwt" })
   }), env);
   assert.equal(badLogin.status, 401);
 
-  // Valid token sets HttpOnly Secure SameSite=None Partitioned cookie
-  const goodLogin = await worker.fetch(new Request("https://local/api/session", {
+  // Different Google account rejected (403)
+  const otherAccountToken = makeTestFirebaseJwt({ email: "autre.utilisateur@gmail.com" });
+  const forbiddenLogin = await worker.fetch(new Request("https://local/api/session/google", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token: "sess-secret-123" })
+    body: JSON.stringify({ idToken: otherAccountToken })
+  }), env);
+  assert.equal(forbiddenLogin.status, 403);
+
+  // Unverified Google email rejected (403)
+  const unverifiedLogin = await worker.fetch(new Request("https://local/api/session/google", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idToken: makeTestFirebaseJwt({ email_verified: false }) })
+  }), env);
+  assert.equal(unverifiedLogin.status, 403);
+
+  // Owner Google account succeeds (200) and sets HttpOnly Secure SameSite=None Partitioned cookie
+  const ownerIdToken = makeTestFirebaseJwt();
+  const goodLogin = await worker.fetch(new Request("https://local/api/session/google", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idToken: ownerIdToken })
   }), env);
   assert.equal(goodLogin.status, 200);
+  const goodData = await goodLogin.json();
+  assert.equal(goodData.unlocked, true);
+  assert.equal(goodData.user.email, "abdelhakmharzi@gmail.com");
+
   const setCookie = goodLogin.headers.get("set-cookie") || "";
   assert.ok(setCookie.includes("mr_session="));
   assert.ok(setCookie.includes("HttpOnly"));
@@ -2053,12 +2171,13 @@ test("mobile-session: HttpOnly cookie unlocks itinerary & alerts safely, enforce
   assert.ok(setCookie.includes("Partitioned"));
   const cookieHeader = setCookie.split(";")[0];
 
-  // Cookie unlocks /api/session and GET /api/itinerary
+  // Cookie unlocks /api/session, /api/missions, /api/settings, /api/itinerary
   const unlockedStatus = await (await worker.fetch(new Request("https://local/api/session", { headers: { cookie: cookieHeader } }), env)).json();
   assert.equal(unlockedStatus.unlocked, true);
   assert.equal(unlockedStatus.method, "cookie");
-  const itinRes = await worker.fetch(new Request("https://local/api/itinerary", { headers: { cookie: cookieHeader } }), env);
-  assert.equal(itinRes.status, 200);
+  assert.equal(unlockedStatus.user.email, "abdelhakmharzi@gmail.com");
+  assert.equal((await worker.fetch(new Request("https://local/api/missions", { headers: { cookie: cookieHeader } }), env)).status, 200);
+  assert.equal((await worker.fetch(new Request("https://local/api/itinerary", { headers: { cookie: cookieHeader } }), env)).status, 200);
 
   // Cookie mutation without X-Requested-With / matching Origin is blocked
   const csrfBlocked = await worker.fetch(new Request("https://local/api/itinerary/recalculate", {
@@ -2074,13 +2193,34 @@ test("mobile-session: HttpOnly cookie unlocks itinerary & alerts safely, enforce
   }), env);
   assert.equal(csrfOk.status, 200);
 
-  // /api/ingest stays strictly Bearer-only (rejects cookie)
-  const ingestCookie = await worker.fetch(new Request("https://local/api/ingest", {
+  // /api/ingest rejects unauthenticated / wrong-repo OIDC, accepts valid Weblocalis/task-archive OIDC
+  assert.equal((await worker.fetch(new Request("https://local/api/ingest", {
     method: "POST",
-    headers: { cookie: cookieHeader, "x-requested-with": "MissionRadar", "content-type": "application/json" },
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ snapshot: true, missions: [] })
+  }), env)).status, 401);
+
+  const wrongRepoOidc = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: makeOidcHeaders({ "content-type": "application/json" }, { repository: "evil/fork" }),
     body: JSON.stringify({ snapshot: true, missions: [] })
   }), env);
-  assert.equal(ingestCookie.status, 401);
+  assert.equal(wrongRepoOidc.status, 401);
+
+  const validOidcIngest = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: makeOidcHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ trigger: "github-actions-cron", snapshot: true, missions: [] })
+  }), env);
+  assert.equal(validOidcIngest.status, 200);
+
+  // Cookie + X-Requested-With also lets the signed-in owner import MHT/JSON from the dashboard
+  const ownerCookieIngest = await worker.fetch(new Request("https://local/api/ingest", {
+    method: "POST",
+    headers: { cookie: cookieHeader, "x-requested-with": "MissionRadar", "content-type": "application/json" },
+    body: JSON.stringify({ trigger: "mht-import", snapshot: true, missions: [] })
+  }), env);
+  assert.equal(ownerCookieIngest.status, 200);
 
   // Logout clears cookie
   const logoutRes = await worker.fetch(new Request("https://local/api/session/logout", { method: "POST" }), env);
@@ -2093,11 +2233,11 @@ test("monthly-goal: validates monthlyGoalEUR and /api/monthly-summary returns ag
   assert.equal(valid.monthlyGoalEUR, 3000);
   assert.throws(() => validateSettings({ postcode: "45000", monthlyGoalEUR: -10 }));
 
-  const env = makeInMemoryEnv("goal-tok");
-  const auth = { authorization: "Bearer goal-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   await worker.fetch(new Request("https://local/api/settings", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ postcode: "45000", urssafRatePercent: 20, monthlyGoalEUR: 1000 })
   }), env);
 
@@ -2119,7 +2259,7 @@ test("monthly-goal: validates monthlyGoalEUR and /api/monthly-summary returns ag
     })
   }), env);
 
-  const summaryRes = await worker.fetch(new Request("https://local/api/monthly-summary"), env);
+  const summaryRes = await worker.fetch(new Request("https://local/api/monthly-summary", { headers: auth }), env);
   assert.equal(summaryRes.status, 200);
   const rawText = await summaryRes.text();
   assert.ok(!rawText.includes("Client Secret Privé"), "must not leak intervention title");
@@ -2135,18 +2275,19 @@ test("monthly-goal: validates monthlyGoalEUR and /api/monthly-summary returns ag
 });
 
 test("automation-status: reports health, cron schedule, run counts, and supports 15-min digest window", async () => {
-  const env = makeInMemoryEnv("auto-tok");
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   env.TELEGRAM_BOT_TOKEN = "bot-tok";
   env.TELEGRAM_CHAT_ID = "123";
 
-  const emptyStatus = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+  const emptyStatus = await (await worker.fetch(new Request("https://local/api/automation/status", { headers: auth }), env)).json();
   assert.equal(emptyStatus.status, "pending");
   assert.equal(emptyStatus.cronConfigured, true);
   assert.equal(emptyStatus.cronSchedule, "*/15 * * * *");
 
   await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
     .bind("github-actions", 12, new Date().toISOString()).run();
-  const okStatus = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+  const okStatus = await (await worker.fetch(new Request("https://local/api/automation/status", { headers: auth }), env)).json();
   assert.equal(okStatus.status, "ok");
   assert.equal(okStatus.totalRuns, 1);
   assert.equal(okStatus.lastRun.mission_count, 12);
@@ -2154,7 +2295,7 @@ test("automation-status: reports health, cron schedule, run counts, and supports
   // Configure digest at 07:35; scheduled run at 07:45 Paris must catch it within the 15-min window
   await worker.fetch(new Request("https://local/api/settings", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ postcode: "45000", alertDailyDigestEnabled: true, alertDailyDigestTime: "07:35" })
   }), env);
 
@@ -2193,7 +2334,12 @@ test("pwa-and-goal-ui: dashboard includes PWA head tags, install button, offline
   assert.ok(DASHBOARD.includes('rel="manifest" href="/manifest.webmanifest"'));
   assert.ok(DASHBOARD.includes('rel="apple-touch-icon" href="/apple-touch-icon.png"'));
   assert.ok(DASHBOARD.includes("serviceWorker.register('/sw.js')"));
-  assert.ok(!/localStorage[\s\S]{0,40}itineraryToken|sessionStorage[\s\S]{0,40}itineraryToken/.test(m[1]));
+  assert.ok(!DASHBOARD.includes("INGEST_TOKEN"));
+  assert.ok(DASHBOARD.includes('id="authGateScreen"'));
+  assert.ok(DASHBOARD.includes('id="googleSignInBtn"'));
+  assert.ok(DASHBOARD.includes('id="googleLogoutBtn"'));
+  assert.ok(DASHBOARD.includes('id="authUserBadge"'));
+  assert.ok(DASHBOARD.includes('<script type="module">'));
 
   for (const id of [
     "pwaInstallBtn",
@@ -2226,11 +2372,11 @@ test("la-rochelle-17000: runtime defaults and UI placeholders are aligned on 170
 });
 
 test("urssaf-reserve: /api/monthly-summary computes monthly and annual URSSAF provision accurately", async () => {
-  const env = makeInMemoryEnv("urssaf-tok");
-  const auth = { authorization: "Bearer urssaf-tok", "content-type": "application/json" };
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   await worker.fetch(new Request("https://local/api/settings", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ postcode: "17000", urssafRatePercent: 21.2, monthlyGoalEUR: 2000 })
   }), env);
 
@@ -2249,7 +2395,7 @@ test("urssaf-reserve: /api/monthly-summary computes monthly and annual URSSAF pr
     body: JSON.stringify({ title: "Intervention année", postcode: "17000", city: "La Rochelle", date: `${otherMonth}-10`, startTime: "10:00", durationMinutes: 60, amountEUR: 300, status: "acceptée" })
   }), env);
 
-  const data = await (await worker.fetch(new Request("https://local/api/monthly-summary"), env)).json();
+  const data = await (await worker.fetch(new Request("https://local/api/monthly-summary", { headers: auth }), env)).json();
   assert.equal(data.grossEUR, 500);
   assert.equal(data.urssafProvisionEUR, 106);
   assert.equal(data.afterUrssafEUR, 394);
@@ -2310,12 +2456,13 @@ test("stale-collector-alert: counts only active Paris collection hours (08:00-18
   assert.equal(middayEval.isStale, true);
   assert.equal(middayEval.shouldAlert, true);
 
-  const env = makeInMemoryEnv("stale-tok");
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
   env.TELEGRAM_BOT_TOKEN = "bot-tok";
   env.TELEGRAM_CHAT_ID = "123";
   await worker.fetch(new Request("https://local/api/settings", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: auth,
     body: JSON.stringify({ postcode: "17000", staleCollectorAlertEnabled: true, staleCollectorHours: 4, alertQuietHoursEnabled: false })
   }), env);
 
@@ -2353,7 +2500,7 @@ test("stale-collector-alert: counts only active Paris collection hours (08:00-18
     // Automation status exposes stale & active window fields and new settings controls exist in dashboard
     assert.ok(DASHBOARD.includes('id="cfg-staleCollectorAlertEnabled"'));
     assert.ok(DASHBOARD.includes('id="cfg-staleCollectorHours"'));
-    const autoData = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+    const autoData = await (await worker.fetch(new Request("https://local/api/automation/status", { headers: auth }), env)).json();
     assert.equal(autoData.staleCollectorAlertEnabled, true);
     assert.equal(autoData.staleCollectorHours, 4);
     assert.equal(typeof autoData.inActiveWindow, "boolean");
@@ -2363,10 +2510,42 @@ test("stale-collector-alert: counts only active Paris collection hours (08:00-18
   }
 });
 
-test("github-actions workflow: tolerates delayed afternoon slots without missing 17:00 or 18:00", () => {
+test("github-actions workflow: tolerates delayed afternoon slots without missing 17:00 or 18:00 and uses OIDC id-token without INGEST_TOKEN", () => {
   const wf = fs.readFileSync(path.resolve(".github/workflows/mission-radar-collector.yml"), "utf8");
   assert.ok(wf.includes("$((10#$PARIS_HOUR)) -ge 13"));
   assert.ok(wf.includes("HAS_SUBSLOTS"));
+  assert.ok(wf.includes("id-token: write"));
+  assert.ok(!wf.includes("INGEST_TOKEN"));
+});
+
+test("security-cleanup: INGEST_TOKEN is completely removed across runtime, UI, config, workflow, and docs", () => {
+  const filesToCheck = [
+    "cloud/auth.js",
+    "cloud/dashboard.js",
+    "cloud/firebase-config.js",
+    "cloud/pwa.js",
+    "cloud/worker.js",
+    "src/collector.js",
+    "src/collector-server.js",
+    "src/scheduler.js",
+    "server.js",
+    "wrangler.jsonc",
+    ".github/workflows/mission-radar-collector.yml",
+    ".env.example",
+    "docs/CLOUD.md",
+    "docs/GITHUB_ACTIONS.md"
+  ];
+  for (const relPath of filesToCheck) {
+    const content = fs.readFileSync(path.resolve(relPath), "utf8");
+    assert.ok(!content.includes("INGEST_TOKEN"), `${relPath} must not contain INGEST_TOKEN`);
+  }
+  for (const cloudFile of fs.readdirSync(path.resolve("cloud")).filter((f) => f.endsWith(".js"))) {
+    const content = fs.readFileSync(path.resolve("cloud", cloudFile), "utf8");
+    assert.ok(!/(?:from|import)\s+['"]node:/.test(content), `cloud/${cloudFile} must not import node:*`);
+  }
+  for (const removedId of ["itinTokenInput", "alertTestToken", "ingestToken", "impactTokenInput"]) {
+    assert.ok(!DASHBOARD.includes(`id="${removedId}"`), `dashboard must not include #${removedId}`);
+  }
 });
 
 
