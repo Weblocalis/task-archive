@@ -128,6 +128,22 @@ try {
   assert.ok(await links.evaluateAll(items => items.every(a => a.scrollWidth <= a.clientWidth)));
   await page.evaluate(taskId => renderImpactModalContent({ taskId, title: 'Mission' }, {}), ids[0]);
   assert.equal(await page.locator('#impactModalBody .task-request a').getAttribute('href'), taskPage + ids[0]);
+
+  // The first refresh upgrades a mission from a snapshot with the old price floor.
+  let recalculations = 0;
+  await page.route('**/api/runs', route => route.fulfill({ json: { runs: [] } }));
+  await page.route('**/api/recalculate', route => {
+    recalculations++;
+    return route.fulfill({ json: { recalculated: 1 } });
+  });
+  await page.route('**/api/missions', route => route.fulfill({ json: { missions: [{
+    taskId: '5', title: 'Petite intervention', amountEUR: 18, durationHours: 0.5,
+    excluded: !recalculations, effectiveHourlyEUR: recalculations ? 26 : null
+  }] } }));
+  await page.evaluate(async () => { switchTab('tabMissions'); await refresh(); });
+  assert.match(await page.locator('#fieldOppsCard').innerText(), /Petite intervention/);
+  await page.evaluate(() => refresh());
+  assert.equal(recalculations, 1);
 } finally {
   await browser.close();
 }

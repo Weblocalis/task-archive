@@ -1,4 +1,4 @@
-import { MIN_TASK_AMOUNT_EUR, evaluateTaskAmountEligibility } from "../cloud/itinerary.js";
+import { evaluateTaskAmountEligibility } from "../cloud/itinerary.js";
 
 const GEOCODING_ENDPOINT = "https://api-adresse.data.gouv.fr/search/";
 
@@ -29,22 +29,6 @@ export function scoreMission(mission, distanceKm, settings = {}) {
   const duration = (mission.durationHours === null || mission.durationHours === undefined || mission.durationHours === "") ? NaN : Number(mission.durationHours);
   const distValid = distanceKm !== null && distanceKm !== undefined && Number.isFinite(distanceKm) && distanceKm >= 0;
   const roadFactor = settings.roadDistanceFactor ?? 1.3;
-  if (amountCheck.excludedBelowMinimum) {
-    return {
-      ...mission,
-      distanceKm: distValid ? Math.round(distanceKm * roadFactor * 10) / 10 : null,
-      roundTripKm: null,
-      estimatedTravelHours: null,
-      estimatedTravelCostEUR: null,
-      netEUR: null,
-      effectiveHourlyEUR: null,
-      score: null,
-      rankLabel: `Exclue (< ${MIN_TASK_AMOUNT_EUR} €)`,
-      excluded: true,
-      missingFields: [],
-      exclusionReason: amountCheck.reason
-    };
-  }
   const valid = amountCheck.eligible && Number.isFinite(duration) && duration > 0 && distValid;
   if (!valid) {
     const missingFields = [];

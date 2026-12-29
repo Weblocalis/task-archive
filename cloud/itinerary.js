@@ -2,7 +2,6 @@
 // Implements the "Itinéraire nomade intelligent" domain logic, routing abstraction, and geocoding.
 
 export const ALLOWED_STATUSES = ["acceptée", "terminée", "annulée"];
-export const MIN_TASK_AMOUNT_EUR = 30;
 
 export const DEFAULT_ITINERARY_SETTINGS = {
   startAddress: "",
@@ -32,24 +31,13 @@ export function evaluateTaskAmountEligibility(amountInput) {
   if (amount === null || amount <= 0) {
     return {
       eligible: false,
-      excludedBelowMinimum: false,
       amountEUR: null,
       reasonCode: "missing-amount",
       reason: "Rémunération absente ou nulle"
     };
   }
-  if (amount < MIN_TASK_AMOUNT_EUR) {
-    return {
-      eligible: false,
-      excludedBelowMinimum: true,
-      amountEUR: amount,
-      reasonCode: "below-minimum-amount",
-      reason: `Montant brut inférieur au seuil minimum (${MIN_TASK_AMOUNT_EUR} €)`
-    };
-  }
   return {
     eligible: true,
-    excludedBelowMinimum: false,
     amountEUR: amount,
     reasonCode: null,
     reason: null
@@ -1156,49 +1144,6 @@ export async function evaluateCandidateInsertion(candidate, itineraryResult, cos
   const candLat = toNum(candidate.latitude);
   const candLon = toNum(candidate.longitude);
   const hasCoords = isValidCoords(candLat, candLon);
-
-  if (amountCheck.excludedBelowMinimum) {
-    const excludedLabel = `Exclue (< ${MIN_TASK_AMOUNT_EUR} €)`;
-    return {
-      taskId: candidate.taskId || null,
-      bonusEUR: candidate.bonusEUR ?? null,
-      title: candidate.title || "Mission",
-      url: candidate.url || "",
-      postcode: candidate.postcode || "",
-      address: candidate.address || "",
-      city: candidate.city || "",
-      rankLabel: candidate.rankLabel || excludedLabel,
-      excluded: true,
-      classicOriginPostcode: candidate.classicOriginPostcode || costSettings.postcode || null,
-      classicDistanceKm: null,
-      classicTravelCostEUR: null,
-      classicNetEUR: null,
-      classicEffectiveHourlyEUR: null,
-      classicRankLabel: candidate.rankLabel || excludedLabel,
-      latitude: hasCoords ? candLat : null,
-      longitude: hasCoords ? candLon : null,
-      date: sched ? sched.date : null,
-      startTime: sched ? sched.time : null,
-      durationMinutes: durationHours !== null && durationHours > 0 ? Math.round(durationHours * 60) : null,
-      amountEUR,
-      verdict: excludedLabel,
-      reason: `${amountCheck.reason}.`,
-      compatible: false,
-      legIn: null,
-      legOut: null,
-      routingEstimated: false,
-      routingSource: "none",
-      deltaDistanceKm: null,
-      deltaTravelMinutes: null,
-      deltaTravelCostEUR: null,
-      marginalNetEUR: null,
-      marginalHourlyEUR: null,
-      safetyMarginMinutes: marginMin,
-      prevStep: null,
-      nextStep: null,
-      nextImpactAlert: null
-    };
-  }
 
   if (!sched || durationHours === null || durationHours <= 0 || !amountCheck.eligible || !hasCoords) {
     const missing = [];

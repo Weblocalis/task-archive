@@ -4,7 +4,6 @@ import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { collectMissionCards, extractMissions } from "./mission-extractor.js";
 import { geocodePostcode, rankMissions } from "./scoring.js";
-import { evaluateTaskAmountEligibility } from "../cloud/itinerary.js";
 
 export const CONFIG_PATH = path.resolve("task-archive.config.json");
 export const PROFILE_PATH = path.resolve(".task-archive-profile");
@@ -686,15 +685,10 @@ export async function collectPortalMissions(config, options = {}) {
       if (!validBonus(mission)) mission.bonusEUR = null;
     }
     let taskArchivesCreated = 0;
-    let skippedBelowMinCount = 0;
     if (!missions.length && boardReady) {
       console.log("[Collecte] Tableau authentifié confirmé, mais aucune mission disponible actuellement (0 mission).");
     } else if (saveTaskMht) {
       for (const mission of missions) {
-        if (evaluateTaskAmountEligibility(mission.amountEUR).excludedBelowMinimum) {
-          skippedBelowMinCount += 1;
-          continue;
-        }
         if (!mission.url || !isTaskDetailUrl(mission.url)) continue;
         try {
           // Read-only navigation + MHTML snapshot (no click, no form submission)
@@ -714,7 +708,7 @@ export async function collectPortalMissions(config, options = {}) {
       }
     }
 
-    console.log(`[Collecte] Collecte réussie : ${missions.length} mission(s) extraite(s), ${taskArchivesCreated} archive(s) mission MHT${skippedBelowMinCount ? `, ${skippedBelowMinCount} exclue(s) (< 30 €)` : ""}.`);
+    console.log(`[Collecte] Collecte réussie : ${missions.length} mission(s) extraite(s), ${taskArchivesCreated} archive(s) mission MHT.`);
 
     let homeCoords = config.homeCoordinates;
     if (!homeCoords && config.homePostcode) {

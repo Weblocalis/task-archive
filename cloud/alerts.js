@@ -305,7 +305,7 @@ export function formatTelegramDailyDigestMessage(digest = {}) {
   }
 
   if (opportunities.length) {
-    lines.push("", "<b>⭐ Meilleures opportunités (≥ 30 €)</b>");
+    lines.push("", "<b>⭐ Meilleures opportunités</b>");
     for (const m of opportunities.slice(0, 3)) {
       const rateStr = Number.isFinite(m.effectiveHourlyEUR) ? `${formatEuro(m.effectiveHourlyEUR)}/h` : "—";
       const amtStr = Number.isFinite(m.amountEUR) ? formatEuro(m.amountEUR) : "—";

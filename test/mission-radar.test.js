@@ -273,7 +273,6 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../cloud/worker.js";
 import {
-  MIN_TASK_AMOUNT_EUR,
   evaluateTaskAmountEligibility,
   computeItinerary,
   evaluateCandidateInsertion,
@@ -1714,48 +1713,22 @@ test("audit: dashboard ships valid JS, distinct classic/nomadic labels, coherent
   assert.ok(m[1].includes("ev.classicEffectiveHourlyEUR"));
 });
 
-test("min-30: centralized eligibility helper enforces strict 30 EUR threshold", () => {
-  assert.equal(MIN_TASK_AMOUNT_EUR, 30);
-  const at29 = evaluateTaskAmountEligibility(29);
-  assert.equal(at29.eligible, false);
-  assert.equal(at29.excludedBelowMinimum, true);
-  assert.ok(at29.reason.includes("30 €"));
-
-  const at2999 = evaluateTaskAmountEligibility(29.99);
-  assert.equal(at2999.eligible, false);
-  assert.equal(at2999.excludedBelowMinimum, true);
-
-  const at30 = evaluateTaskAmountEligibility(30);
-  assert.equal(at30.eligible, true);
-  assert.equal(at30.excludedBelowMinimum, false);
-
-  const at35 = evaluateTaskAmountEligibility(35);
-  assert.equal(at35.eligible, true);
-  assert.equal(at35.excludedBelowMinimum, false);
-
-  const missing = evaluateTaskAmountEligibility(null);
-  assert.equal(missing.eligible, false);
-  assert.equal(missing.excludedBelowMinimum, false);
-  assert.equal(missing.reasonCode, "missing-amount");
+test("any positive amount is eligible, missing and non-positive payments remain invalid", () => {
+  for (const n of [0.01, 1, 25, 29.99, 30, 35]) assert.equal(evaluateTaskAmountEligibility(n).eligible, true);
+  for (const n of [null, undefined, "", 0, -1]) assert.equal(evaluateTaskAmountEligibility(n).eligible, false);
 });
 
-test("min-30: scoreMission and computeMissionMetrics exclude < 30 EUR while keeping 30 EUR and 35 EUR admissible", () => {
+test("local and cloud scores include small payments", () => {
   const m29 = scoreMission({ taskId: "s29", amountEUR: 29, durationHours: 1, postcode: "45000" }, 5, {});
-  assert.equal(m29.excluded, true);
-  assert.equal(m29.rankLabel, "Exclue (< 30 €)");
-  assert.equal(m29.netEUR, null);
-  assert.equal(m29.effectiveHourlyEUR, null);
-  assert.equal(m29.score, null);
+  assert.equal(m29.excluded, false);
+  assert.ok(Number.isFinite(m29.netEUR) && Number.isFinite(m29.effectiveHourlyEUR));
   assert.equal(m29.amountEUR, 29);
   assert.equal(m29.durationHours, 1);
 
   const m2999 = computeMissionMetrics({ taskId: "w2999", amountEUR: 29.99, durationHours: 1, postcode: "45000" }, 2, baseCloudSettings, "45000");
-  assert.equal(m2999.excluded, true);
-  assert.equal(m2999.rankLabel, "Exclue (< 30 €)");
-  assert.equal(m2999.netEUR, null);
-  assert.equal(m2999.effectiveHourlyEUR, null);
+  assert.equal(m2999.excluded, false);
+  assert.ok(Number.isFinite(m2999.netEUR) && Number.isFinite(m2999.effectiveHourlyEUR));
   assert.equal(m2999.amountEUR, 29.99);
-  assert.ok(m2999.exclusionReason.includes("30 €"));
 
   const m30 = computeMissionMetrics({ taskId: "w30", amountEUR: 30, durationHours: 1, postcode: "45000" }, 0, baseCloudSettings, "45000");
   assert.equal(m30.excluded, false);
@@ -1769,7 +1742,7 @@ test("min-30: scoreMission and computeMissionMetrics exclude < 30 EUR while keep
   assert.equal(m35.effectiveHourlyEUR, 27.58);
 });
 
-test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or enter itinerary simulations", async () => {
+test("small tasks enter itinerary simulations and qualify for hourly alerts", async () => {
   const itinerary = await computeItinerary([
     { id: "acc-1", title: "Dompierre", ...DOMPIERRE, date: "2026-12-30", startTime: "09:00", durationMinutes: 60, amountEUR: 80, status: "acceptée" }
   ], DEFAULT_ITINERARY_SETTINGS, baseCloudSettings, makeMockRouter());
@@ -1780,7 +1753,7 @@ test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or e
     return makeMockRouter()(from, to);
   };
 
-  // Direct candidate evaluation refuses 29.99 EUR without calling route lookups
+  // Route the candidate even when its total is below the former minimum.
   const direct2999 = await evaluateCandidateInsertion({
     taskId: "cand-2999",
     title: "Petite tâche",
@@ -1789,14 +1762,10 @@ test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or e
     durationHours: 1,
     amountEUR: 29.99
   }, itinerary, baseCloudSettings, spyRouter);
-  assert.equal(routeCalls, 0);
-  assert.equal(direct2999.excluded, true);
-  assert.equal(direct2999.compatible, false);
-  assert.equal(direct2999.verdict, "Exclue (< 30 €)");
-  assert.equal(direct2999.marginalNetEUR, null);
-  assert.equal(direct2999.marginalHourlyEUR, null);
+  assert.ok(routeCalls > 0);
+  assert.equal(direct2999.compatible, true);
+  assert.ok(Number.isFinite(direct2999.marginalHourlyEUR));
 
-  // Alert selection skips 29 and 29.99 EUR even with ultra-low threshold, while accepting 30 EUR and 50 EUR
   const alerts = await selectQualifyingMissionAlerts([
     { taskId: "a-29", title: "T29", ...DOMPIERRE, postcode: "17139", scheduledAt: "2026-12-30T11:30:00", durationHours: 0.5, amountEUR: 29 },
     { taskId: "a-2999", title: "T29.99", ...DOMPIERRE, postcode: "17139", scheduledAt: "2026-12-30T12:30:00", durationHours: 0.5, amountEUR: 29.99 },
@@ -1804,10 +1773,10 @@ test("min-30: excluded < 30 EUR tasks never trigger Telegram/Webhook alerts or e
     { taskId: "a-50", title: "T50", ...DOMPIERRE, postcode: "17139", scheduledAt: "2026-12-30T16:00:00", durationHours: 1, amountEUR: 50 }
   ], itinerary, { ...baseCloudSettings, alertsEnabled: true, alertMinHourlyEUR: 10 }, { routeLegFn: makeMockRouter() });
 
-  assert.deepEqual(alerts.map((a) => a.mission.taskId).sort(), ["a-30", "a-50"]);
+  assert.deepEqual(alerts.map((a) => a.mission.taskId).sort(), ["a-29", "a-2999", "a-30", "a-50"]);
 });
 
-test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR missions stay intact", async () => {
+test("ingestion and simulation include small payments without changing accepted tasks", async () => {
   const env = makeInMemoryEnv();
   const auth = makeUserHeaders({ "content-type": "application/json" });
 
@@ -1842,21 +1811,19 @@ test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR
   }), env);
   assert.equal(ingRes.status, 200);
 
-  // Stored D1 rows keep original amounts intact while marking < 30 EUR excluded
+  // All payments are stored without amount exclusions.
   const { missions } = await (await worker.fetch(new Request("https://local/api/missions", { headers: auth }), env)).json();
   assert.equal(missions.length, 4);
   const stored29 = missions.find((m) => m.taskId === "m-29");
   const stored2999 = missions.find((m) => m.taskId === "m-2999");
   const stored30 = missions.find((m) => m.taskId === "m-30");
-  assert.equal(stored29.excluded, true);
-  assert.equal(stored29.rankLabel, "Exclue (< 30 €)");
+  assert.equal(stored29.excluded, false);
   assert.equal(stored29.amountEUR, 29);
-  assert.equal(stored29.effectiveHourlyEUR, null);
-  assert.equal(stored2999.excluded, true);
+  assert.equal(stored2999.excluded, false);
   assert.equal(stored2999.amountEUR, 29.99);
   assert.equal(stored30.excluded, false);
 
-  // Itinerary evaluation completely excludes m-29 and m-2999 from proposed evaluations
+  // Every collected task is evaluated.
   const evalHttp = await worker.fetch(new Request("https://local/api/itinerary/evaluate", {
     method: "POST",
     headers: auth,
@@ -1864,8 +1831,7 @@ test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR
   }), env);
   assert.equal(evalHttp.status, 200);
   const evalRes = await evalHttp.json();
-  assert.equal(evalRes.excludedBelowMinCount, 2);
-  assert.deepEqual(evalRes.evaluations.map((e) => e.taskId).sort(), ["m-30", "m-35"]);
+  assert.deepEqual(evalRes.evaluations.map((e) => e.taskId).sort(), ["m-29", "m-2999", "m-30", "m-35"]);
 
   // Accepted 25 EUR mission remains completely intact in itinerary
   const itinHttp = await worker.fetch(new Request("https://local/api/itinerary", { headers: auth }), env);
@@ -1877,13 +1843,13 @@ test("min-30: Worker /api/ingest, /api/itinerary/evaluate, and accepted < 30 EUR
   assert.equal(itinData.summary.totalGrossEUR, 25);
 });
 
-test("min-30: dashboard includes Exclues (< 30 €) chip and excludes < 30 EUR from KPI/zones/map", () => {
+test("dashboard has no obsolete payment exclusions", () => {
   const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(m);
   assert.doesNotThrow(() => new Function(m[1]));
-  assert.ok(DASHBOARD.includes('id="chipExclues"'));
+  assert.ok(!DASHBOARD.includes("chipExclues"));
   assert.ok(m[1].includes("isExcludedMission"));
-  assert.ok(m[1].includes("excludedBelowMinCount"));
+  assert.ok(!m[1].includes("excludedBelowMinCount"));
 });
 
 test("mobile-ui: optimizes touch targets, 16px mobile inputs, 2x2 itinerary metrics, scoped KPIs, and reduced motion", () => {
