@@ -55,6 +55,39 @@ try {
     assert.ok(await page.locator('#itinFormModal').isVisible());
     await page.locator('#itinFormCloseBtn').click();
   }
+
+  // Simulate an authenticated session and a planning change during analysis.
+  page.setDefaultTimeout(5000);
+  let requests = 0;
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/itinerary/evaluate', async route => {
+    const n = ++requests;
+    if (n === 1) await pending;
+    if (n === 3) return route.fulfill({ status: 503, json: { error: 'Indisponible' } });
+    await route.fulfill({ json: { evaluations: [{ title: 'Mission ' + n, taskId: '1' }] } });
+  });
+  await page.evaluate(() => {
+    sessionUnlocked = true;
+    switchTab('tabMissions');
+    itineraryData = null;
+    switchTab('tabItinerary');
+    renderItineraryAll({ steps: [] });
+  });
+  await page.waitForFunction(() => document.querySelector('#itinEvalStatus').textContent.includes('Simulation'));
+  await page.evaluate(() => {
+    switchTab('tabItinerary');
+    renderItineraryAll({ steps: [] });
+    renderItineraryAll({ steps: [] });
+  });
+  release();
+  await page.locator('#itinEvalList').getByText('Mission 2', { exact: true }).waitFor();
+  assert.equal(requests, 2);
+  assert.equal(await page.locator('#itinEvalBtn').isVisible(), false);
+  await page.evaluate(() => { switchTab('tabMissions'); switchTab('tabItinerary'); });
+  await page.locator('#itinEvalBtn').click();
+  await page.locator('#itinEvalList').getByText('Mission 4', { exact: true }).waitFor();
+  assert.equal(requests, 4);
 } finally {
   await browser.close();
 }
