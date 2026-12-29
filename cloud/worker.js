@@ -666,9 +666,174 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
   };
 }
 
+function getGitHubApiToken(env) {
+  return String((env && (env.GITHUB_PAT || env.GITHUB_TOKEN)) || "").trim();
+}
+
+function parseGitHubRepository(env) {
+  const raw = String((env && env.GITHUB_REPOSITORY) || DEFAULT_GITHUB_REPOSITORY || "").trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw)) return null;
+  const [owner, repo] = raw.split("/");
+  return { raw, owner, repo };
+}
+
+function getGitHubWorkflowFile(env) {
+  return String((env && env.GITHUB_WORKFLOW_FILE) || "mission-radar-collector.yml").trim() || "mission-radar-collector.yml";
+}
+
+function getGitHubDefaultRef(env) {
+  return String((env && env.GITHUB_REF) || "main").trim() || "main";
+}
+
+async function fetchGitHubWorkflowRuns(env, { perPage = 8 } = {}) {
+  const repoInfo = parseGitHubRepository(env);
+  const workflowFile = getGitHubWorkflowFile(env);
+  const token = getGitHubApiToken(env);
+  if (!repoInfo) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Dépôt GitHub invalide (GITHUB_REPOSITORY).",
+      repository: "",
+      workflowFile,
+      dispatchConfigured: Boolean(token),
+      runs: []
+    };
+  }
+  const limit = Math.min(20, Math.max(1, Number(perPage) || 8));
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(repoInfo.owner)}/${encodeURIComponent(repoInfo.repo)}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?per_page=${limit}`;
+  const headers = {
+    accept: "application/vnd.github+json",
+    "user-agent": "MissionRadar-Worker",
+    "x-github-api-version": "2022-11-28"
+  };
+  if (token) headers.authorization = `Bearer ${token}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(apiUrl, { headers, signal: controller.signal });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const ghMsg = data && data.message ? String(data.message) : `HTTP ${resp.status}`;
+      const hint = !token && (resp.status === 401 || resp.status === 403 || resp.status === 404)
+        ? " Configure le secret GITHUB_PAT sur le Worker Cloudflare."
+        : "";
+      return {
+        ok: false,
+        status: resp.status >= 400 ? resp.status : 502,
+        error: `GitHub API (${resp.status}) : ${ghMsg}.${hint}`,
+        repository: repoInfo.raw,
+        workflowFile,
+        dispatchConfigured: Boolean(token),
+        runs: []
+      };
+    }
+    const rawRuns = Array.isArray(data && data.workflow_runs) ? data.workflow_runs : [];
+    const runs = rawRuns.map((r) => ({
+      id: r.id,
+      runNumber: r.run_number ?? null,
+      name: r.name || "Mission Radar Collector",
+      event: r.event || "",
+      status: r.status || "unknown",
+      conclusion: r.conclusion || null,
+      headBranch: r.head_branch || "",
+      htmlUrl: r.html_url || "",
+      createdAt: r.created_at || null,
+      updatedAt: r.updated_at || null,
+      actor: r.actor && r.actor.login ? r.actor.login : null
+    }));
+    return {
+      ok: true,
+      repository: repoInfo.raw,
+      workflowFile,
+      dispatchConfigured: Boolean(token),
+      runs
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: "Impossible de joindre GitHub Actions : " + ((err && err.message) || "erreur réseau"),
+      repository: repoInfo.raw,
+      workflowFile,
+      dispatchConfigured: Boolean(token),
+      runs: []
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function dispatchGitHubWorkflow(env, { saveTaskMht = true, ref = "" } = {}) {
+  const repoInfo = parseGitHubRepository(env);
+  const workflowFile = getGitHubWorkflowFile(env);
+  const token = getGitHubApiToken(env);
+  if (!repoInfo) {
+    return { ok: false, status: 400, error: "Dépôt GitHub invalide (GITHUB_REPOSITORY)." };
+  }
+  if (!token) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Secret GITHUB_PAT manquant côté Cloudflare Worker. Ajoute un Fine-grained PAT (Actions : Read and write sur " + repoInfo.raw + ") dans Cloudflare Worker → Settings → Variables and Secrets."
+    };
+  }
+  const targetRef = ref || getGitHubDefaultRef(env);
+  const apiUrl = `https://api.github.com/repos/${encodeURIComponent(repoInfo.owner)}/${encodeURIComponent(repoInfo.repo)}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(apiUrl, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "MissionRadar-Worker",
+        "x-github-api-version": "2022-11-28"
+      },
+      body: JSON.stringify({
+        ref: targetRef,
+        inputs: {
+          save_task_mht: saveTaskMht === false ? "false" : "true"
+        }
+      })
+    });
+    if (resp.status === 204 || resp.ok) {
+      return {
+        ok: true,
+        triggered: true,
+        repository: repoInfo.raw,
+        workflowFile,
+        ref: targetRef,
+        saveTaskMht: saveTaskMht !== false,
+        triggeredAt: new Date().toISOString()
+      };
+    }
+    const errBody = await resp.json().catch(() => ({}));
+    const ghMsg = errBody && errBody.message ? String(errBody.message) : `HTTP ${resp.status}`;
+    return {
+      ok: false,
+      status: resp.status >= 400 ? resp.status : 502,
+      error: `Échec du déclenchement GitHub Actions (${resp.status}) : ${ghMsg}`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: "Erreur réseau lors du déclenchement GitHub Actions : " + ((err && err.message) || "inconnue")
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function buildAutomationStatusPayload(env) {
   const settings = await getSettings(env);
   const channelsConfigured = getAlertChannelStatus(env);
+  const repoInfo = parseGitHubRepository(env);
   const { results: recentRuns = [] } = await env.DB.prepare(
     "SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 15"
   ).all();
@@ -728,6 +893,9 @@ async function buildAutomationStatusPayload(env) {
     cronConfigured: true,
     cronSchedule: "*/15 * * * *",
     collectorConfigured: Boolean(env.COLLECTOR_URL),
+    githubDispatchConfigured: Boolean(getGitHubApiToken(env)),
+    githubRepository: repoInfo ? repoInfo.raw : DEFAULT_GITHUB_REPOSITORY,
+    githubWorkflowFile: getGitHubWorkflowFile(env),
     channelsConfigured,
     digestEnabled: Boolean(settings.alertDailyDigestEnabled),
     digestTime: settings.alertDailyDigestTime || "07:30",
@@ -1037,6 +1205,77 @@ async function handleItineraryRequest(request, env, url) {
     return json({ retriedInterventionId: interventionId, leg, itinerary });
   }
 
+  const completeMatch = path.match(/^\/api\/itinerary\/interventions\/([A-Za-z0-9_-]{1,80})\/complete$/);
+  if (completeMatch && method === "POST") {
+    const id = completeMatch[1];
+    const existingRow = await env.DB.prepare("SELECT * FROM planned_interventions WHERE id = ?").bind(id).first();
+    if (!existingRow) return json({ error: "Intervention introuvable." }, 404);
+    const existing = rowToIntervention(existingRow);
+
+    let input = {};
+    try {
+      const rawBody = await request.text();
+      if (rawBody.trim()) input = JSON.parse(rawBody);
+    } catch {
+      return json({ error: "Invalid JSON" }, 400);
+    }
+    const useAsStartPoint = input.useAsStartPoint !== false;
+    const now = new Date().toISOString();
+
+    await env.DB.prepare(
+      "UPDATE planned_interventions SET status = 'terminée', updated_at = ? WHERE id = ?"
+    ).bind(now, id).run();
+
+    let startPointUpdated = false;
+    let startLatitude = toFiniteNumber(existing.latitude);
+    let startLongitude = toFiniteNumber(existing.longitude);
+    const hasLocation = Boolean(
+      existing.address ||
+      existing.postcode ||
+      existing.city ||
+      (startLatitude !== null && startLongitude !== null)
+    );
+    if (useAsStartPoint && hasLocation) {
+      const currentSettings = await getItinerarySettings(env);
+      const startAddress = existing.address || "";
+      let startPostcode = existing.postcode || "";
+      let startCity = existing.city || "";
+      if (startLatitude === null && startLongitude === null) {
+        const autoGeo = await tryAutoGeocode(startAddress, startPostcode, startCity);
+        if (autoGeo.best && autoGeo.unambiguous) {
+          startLatitude = autoGeo.best.latitude;
+          startLongitude = autoGeo.best.longitude;
+          if (!startCity && autoGeo.best.city) startCity = autoGeo.best.city;
+          if (!startPostcode && autoGeo.best.postcode) startPostcode = autoGeo.best.postcode;
+        }
+      }
+      await env.DB.prepare(
+        "INSERT INTO itinerary_settings (id, start_address, start_postcode, start_city, start_latitude, start_longitude, safety_margin_minutes, updated_at) " +
+          "VALUES (1, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(id) DO UPDATE SET start_address=excluded.start_address, start_postcode=excluded.start_postcode, start_city=excluded.start_city, " +
+          "start_latitude=excluded.start_latitude, start_longitude=excluded.start_longitude, safety_margin_minutes=excluded.safety_margin_minutes, updated_at=excluded.updated_at"
+      ).bind(
+        startAddress,
+        startPostcode,
+        startCity,
+        startLatitude,
+        startLongitude,
+        currentSettings.safetyMarginMinutes ?? 20,
+        now
+      ).run();
+      startPointUpdated = true;
+    }
+
+    const itinerary = await buildItineraryPayload(env);
+    return json({
+      ok: true,
+      completedId: id,
+      startPointUpdated,
+      settings: itinerary.settings,
+      itinerary
+    });
+  }
+
   if (path === "/api/itinerary/recalculate" && method === "POST") {
     await env.DB.prepare("DELETE FROM route_cache").run();
     return json(await buildItineraryPayload(env, { forceRefresh: true }));
@@ -1194,6 +1433,26 @@ export default {
     if (url.pathname === "/api/automation/status" && request.method === "GET") {
       if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
       return json(await buildAutomationStatusPayload(env));
+    }
+    if (url.pathname === "/api/github/runs" && request.method === "GET") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
+      const perPage = Number(url.searchParams.get("per_page") || 8);
+      const result = await fetchGitHubWorkflowRuns(env, { perPage });
+      return json(result, result.ok ? 200 : (result.status || 502));
+    }
+    if (url.pathname === "/api/github/collect" && request.method === "POST") {
+      if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized" }, 401);
+      let input = {};
+      try {
+        const rawBody = await request.text();
+        if (rawBody.trim()) input = JSON.parse(rawBody);
+      } catch {
+        return json({ error: "Invalid JSON" }, 400);
+      }
+      const saveTaskMht = input && input.saveTaskMht !== undefined ? parseOptionalBool(input.saveTaskMht, true) : true;
+      const ref = input && typeof input.ref === "string" ? input.ref.trim() : "";
+      const result = await dispatchGitHubWorkflow(env, { saveTaskMht, ref });
+      return json(result, result.ok ? 200 : (result.status || 502));
     }
     if (url.pathname === "/api/itinerary" || url.pathname.startsWith("/api/itinerary/")) {
       return handleItineraryRequest(request, env, url);

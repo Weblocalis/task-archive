@@ -28,7 +28,8 @@ L'envoi des missions vers Cloudflare (`/api/ingest`) s'authentifie automatiqueme
 
 ## Déclenchement et artefacts
 
-- **Manuel** : onglet **Actions → Mission Radar Collector → Run workflow**.
+- **Manuel depuis l'application** : onglet **Importer / Collectes → Lancer une collecte maintenant** (nécessite le secret `GITHUB_PAT` configuré côté Worker Cloudflare avec la permission **Actions : Read and write** sur `Weblocalis/task-archive`).
+- **Manuel depuis GitHub** : onglet **Actions → Mission Radar Collector → Run workflow**.
 - **Automatique** : planificateur unique dans GitHub Actions (cron Cloudflare désactivé dans `wrangler.jsonc` pour éviter tout doublon) :
   - `*/15 6-10 * * *` (UTC) + `0 11-17 * * *` (UTC), filtrés en heure `Europe/Paris` par tranche de 15 min :
   - **08:00 à 12:00 inclus** : toutes les 15 min (17 créneaux).

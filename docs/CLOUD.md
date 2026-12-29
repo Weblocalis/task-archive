@@ -12,8 +12,9 @@
 1. Créer une base D1 Cloudflare nommée `mission-radar`, puis remplacer `database_id` dans `wrangler.jsonc`.
 2. Appliquer le schéma: `npx wrangler d1 migrations apply mission-radar --remote`.
 3. Définir les variables dans `wrangler.jsonc`: `ALLOWED_USER_EMAIL` (compte Google autorisé) et `GITHUB_REPOSITORY` (dépôt GitHub OIDC autorisé).
-4. Dans Firebase Console → Authentication → Settings → Authorized domains, autoriser le domaine Workers (`task-archive.weblocalis.workers.dev`).
-5. Déployer: `npx wrangler deploy`.
+4. (Optionnel) Pour déclencher la collecte GitHub Actions directement depuis l'application mobile (« Lancer une collecte maintenant »), ajouter le secret `GITHUB_PAT` dans Cloudflare Workers → Settings → Variables and Secrets (Fine-grained PAT GitHub limité au dépôt `Weblocalis/task-archive` avec la permission **Actions : Read and write**).
+5. Dans Firebase Console → Authentication → Settings → Authorized domains, autoriser le domaine Workers (`task-archive.weblocalis.workers.dev`).
+6. Déployer: `npx wrangler deploy`.
 
 ## Import des missions depuis un MHT
 

@@ -2548,4 +2548,198 @@ test("security-cleanup: INGEST_TOKEN is completely removed across runtime, UI, c
   }
 });
 
+test("github-actions-control: /api/github/runs and /api/github/collect enforce auth, handle missing GITHUB_PAT, and proxy GitHub REST API", async () => {
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
+
+  assert.equal((await worker.fetch(new Request("https://local/api/github/runs"), env)).status, 401);
+  assert.equal((await worker.fetch(new Request("https://local/api/github/collect", { method: "POST" }), env)).status, 401);
+
+  // Without GITHUB_PAT, /api/github/collect returns 400 with French guidance
+  const missingPatRes = await worker.fetch(new Request("https://local/api/github/collect", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ saveTaskMht: true })
+  }), env);
+  assert.equal(missingPatRes.status, 400);
+  const missingPatJson = await missingPatRes.json();
+  assert.equal(missingPatJson.ok, false);
+  assert.ok(missingPatJson.error.includes("GITHUB_PAT"));
+
+  const origFetch = globalThis.fetch;
+  const ghCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const s = String(url);
+    ghCalls.push({ url: s, method: init.method || "GET", headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : null });
+    if (s.includes("/actions/workflows/mission-radar-collector.yml/runs")) {
+      return new Response(JSON.stringify({
+        workflow_runs: [
+          {
+            id: 901,
+            run_number: 42,
+            name: "Mission Radar Collector",
+            event: "workflow_dispatch",
+            status: "completed",
+            conclusion: "success",
+            head_branch: "main",
+            html_url: "https://github.com/Weblocalis/task-archive/actions/runs/901",
+            created_at: "2026-12-28T10:00:00Z",
+            updated_at: "2026-12-28T10:01:30Z",
+            actor: { login: "Weblocalis" }
+          }
+        ]
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (s.includes("/actions/workflows/mission-radar-collector.yml/dispatches")) {
+      return new Response(null, { status: 204 });
+    }
+    throw new Error("unexpected fetch " + s);
+  };
+
+  try {
+    // 1. /api/github/runs works read-only even without GITHUB_PAT
+    const runsNoPatRes = await worker.fetch(new Request("https://local/api/github/runs?per_page=5", { headers: auth }), env);
+    assert.equal(runsNoPatRes.status, 200);
+    const runsNoPatJson = await runsNoPatRes.json();
+    assert.equal(runsNoPatJson.ok, true);
+    assert.equal(runsNoPatJson.dispatchConfigured, false);
+    assert.equal(runsNoPatJson.repository, "Weblocalis/task-archive");
+    assert.equal(runsNoPatJson.runs.length, 1);
+    assert.equal(runsNoPatJson.runs[0].runNumber, 42);
+    assert.equal(runsNoPatJson.runs[0].conclusion, "success");
+
+    // 2. With GITHUB_PAT, both runs and dispatch send Bearer token
+    const envWithPat = { ...env, GITHUB_PAT: "ghp_test_pat_123" };
+    const runsWithPatRes = await worker.fetch(new Request("https://local/api/github/runs", { headers: auth }), envWithPat);
+    const runsWithPatJson = await runsWithPatRes.json();
+    assert.equal(runsWithPatJson.dispatchConfigured, true);
+    assert.equal(ghCalls[1].headers.authorization, "Bearer ghp_test_pat_123");
+
+    const collectRes = await worker.fetch(new Request("https://local/api/github/collect", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ saveTaskMht: true })
+    }), envWithPat);
+    assert.equal(collectRes.status, 200);
+    const collectJson = await collectRes.json();
+    assert.equal(collectJson.ok, true);
+    assert.equal(collectJson.triggered, true);
+    assert.equal(collectJson.repository, "Weblocalis/task-archive");
+    const dispatchCall = ghCalls.find((c) => c.url.includes("/dispatches"));
+    assert.ok(dispatchCall);
+    assert.equal(dispatchCall.method, "POST");
+    assert.equal(dispatchCall.headers.authorization, "Bearer ghp_test_pat_123");
+    assert.deepEqual(dispatchCall.body, { ref: "main", inputs: { save_task_mht: "true" } });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("field-complete-action: POST /api/itinerary/interventions/:id/complete marks step terminée and sets itinerary start point", async () => {
+  const env = makeInMemoryEnv();
+  const auth = makeUserHeaders({ "content-type": "application/json" });
+
+  assert.equal((await worker.fetch(new Request("https://local/api/itinerary/interventions/abc/complete", { method: "POST" }), env)).status, 401);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("router.project-osrm.org")) {
+      return new Response(JSON.stringify({
+        code: "Ok",
+        routes: [{ distance: 42000, duration: 2400, geometry: { type: "LineString", coordinates: [[DOMPIERRE.longitude, DOMPIERRE.latitude], [ROCHEFORT.longitude, ROCHEFORT.latitude]] } }]
+      }), { status: 200 });
+    }
+    throw new Error("unexpected fetch " + s);
+  };
+
+  try {
+    // Configure initial safety margin = 25 min
+    await worker.fetch(new Request("https://local/api/itinerary/settings", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        startAddress: "Port de La Rochelle",
+        startPostcode: "17000",
+        startCity: "La Rochelle",
+        startLatitude: 46.1591,
+        startLongitude: -1.1511,
+        safetyMarginMinutes: 25
+      })
+    }), env);
+
+    const step1 = await (await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        title: "Client Dompierre",
+        ...DOMPIERRE,
+        date: "2026-12-30",
+        startTime: "09:00",
+        durationMinutes: 90,
+        amountEUR: 85,
+        status: "acceptée"
+      })
+    }), env)).json();
+
+    const step2 = await (await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        title: "Client Rochefort",
+        ...ROCHEFORT,
+        date: "2026-12-30",
+        startTime: "14:00",
+        durationMinutes: 120,
+        amountEUR: 110,
+        status: "acceptée"
+      })
+    }), env)).json();
+
+    const completeRes = await worker.fetch(new Request(`https://local/api/itinerary/interventions/${step1.id}/complete`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ useAsStartPoint: true })
+    }), env);
+    assert.equal(completeRes.status, 200);
+    const completeJson = await completeRes.json();
+    assert.equal(completeJson.ok, true);
+    assert.equal(completeJson.completedId, step1.id);
+    assert.equal(completeJson.startPointUpdated, true);
+    assert.equal(completeJson.settings.startPostcode, DOMPIERRE.postcode);
+    assert.equal(completeJson.settings.startCity, DOMPIERRE.city);
+    assert.equal(completeJson.settings.startLatitude, DOMPIERRE.latitude);
+    assert.equal(completeJson.settings.startLongitude, DOMPIERRE.longitude);
+    assert.equal(completeJson.settings.safetyMarginMinutes, 25);
+
+    const completedStep = completeJson.itinerary.steps.find((s) => s.id === step1.id);
+    const nextStep = completeJson.itinerary.steps.find((s) => s.id === step2.id);
+    assert.equal(completedStep.status, "terminée");
+    assert.equal(nextStep.status, "acceptée");
+    assert.equal(nextStep.origin.type, "manual");
+    assert.equal(nextStep.origin.latitude, DOMPIERRE.latitude);
+    assert.equal(nextStep.origin.longitude, DOMPIERRE.longitude);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("dashboard-github-and-complete-ui: includes GitHub collect controls, Terminer & partir d'ici button, valid JS, and single-month goal card", () => {
+  const m = DASHBOARD.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  assert.doesNotThrow(() => new Function(m[1]));
+
+  for (const id of ["triggerGithubCollectBtn", "refreshGithubRunsBtn", "githubRunsList", "githubRunsBadge", "githubCollectStatus"]) {
+    assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
+  }
+  assert.ok(DASHBOARD.includes("Lancer une collecte maintenant"));
+  assert.ok(DASHBOARD.includes("Terminer & partir d’ici"));
+  assert.ok(m[1].includes("window.completeAndSetStart"));
+  assert.ok(m[1].includes("/api/github/runs"));
+  assert.ok(m[1].includes("/api/github/collect"));
+  assert.ok(m[1].includes("/complete"));
+  assert.ok(DASHBOARD.includes("Objectif mensuel net"));
+});
+
+
 
