@@ -14,7 +14,7 @@ export const DEFAULT_CONFIG = {
   portalUrl: "https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board",
   portalWelcomeUrl: "https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome",
   portalEmail: "",
-  homePostcode: "45000",
+  homePostcode: "17000",
   homeCoordinates: null,
   timezone: "Europe/Paris",
   schedule: [

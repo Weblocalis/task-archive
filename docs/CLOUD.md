@@ -35,7 +35,7 @@ Format d'import:
       "scheduledAt": "2026-12-20T10:00:00.000Z",
       "durationHours": 2,
       "amountEUR": 80,
-      "postcode": "45000"
+      "postcode": "17000"
     }
   ]
 }

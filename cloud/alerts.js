@@ -295,6 +295,111 @@ export async function dispatchDailyDigest(digest, env = {}) {
   };
 }
 
+export function formatTelegramStaleCollectorMessage(info = {}) {
+  const threshold = Number(info.thresholdHours) || 6;
+  const ageLabel = Number.isFinite(info.ageHours) ? `${info.ageHours} h` : "inconnue";
+  const lastRunText = info.lastRunAt ? escapeHtml(String(info.lastRunAt)) : "aucune collecte enregistrée";
+  const lines = [
+    "⚠️ <b>Alerte collecte Mission Radar</b>",
+    `Aucune nouvelle collecte réussie depuis <b>${escapeHtml(ageLabel)}</b> (seuil : ${escapeHtml(threshold)} h).`,
+    `Dernière collecte : ${lastRunText}`
+  ];
+  if (info.lastTrigger) {
+    lines.push(`Dernier déclencheur : ${escapeHtml(String(info.lastTrigger))}`);
+  }
+  lines.push("Vérifie le workflow GitHub Actions ou le collecteur configuré.");
+  return lines.join("\n");
+}
+
+export async function dispatchStaleCollectorAlert(info = {}, env = {}) {
+  const channels = getAlertChannelStatus(env);
+  if (!channels.telegram && !channels.webhook) {
+    return { sent: false, channel: "none", errors: ["Aucun canal Telegram ou Webhook configuré."] };
+  }
+
+  const results = [];
+  const usedChannels = [];
+  const errors = [];
+
+  if (channels.telegram) {
+    usedChannels.push("telegram");
+    const token = String(env.TELEGRAM_BOT_TOKEN).trim();
+    const chatId = String(env.TELEGRAM_CHAT_ID).trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALERT_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: formatTelegramStaleCollectorMessage(info),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        })
+      });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        throw new Error(`Telegram HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`);
+      }
+      results.push({ channel: "telegram", ok: true });
+    } catch (err) {
+      const msg = (err && err.message) || "erreur Telegram";
+      errors.push(msg);
+      results.push({ channel: "telegram", ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (channels.webhook) {
+    usedChannels.push("webhook");
+    const webhookUrl = String(env.ALERT_WEBHOOK_URL).trim();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALERT_TIMEOUT_MS);
+    try {
+      const headers = { "content-type": "application/json", accept: "application/json" };
+      if (env.ALERT_WEBHOOK_SECRET) {
+        headers["x-missionradar-secret"] = String(env.ALERT_WEBHOOK_SECRET).trim();
+      }
+      const threshold = Number(info.thresholdHours) || 6;
+      const ageLabel = Number.isFinite(info.ageHours) ? `${info.ageHours} h` : "inconnue";
+      const plainSummary = `Alerte collecte Mission Radar : aucune collecte réussie depuis ${ageLabel} (seuil ${threshold} h).`;
+      const res = await fetch(webhookUrl, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          event: "stale_collector",
+          sentAt: new Date().toISOString(),
+          message: plainSummary,
+          text: plainSummary,
+          thresholdHours: threshold,
+          ageHours: info.ageHours ?? null,
+          lastRunAt: info.lastRunAt || null
+        })
+      });
+      if (!res.ok) throw new Error(`Webhook HTTP ${res.status}`);
+      results.push({ channel: "webhook", ok: true });
+    } catch (err) {
+      const msg = (err && err.message) || "erreur Webhook";
+      errors.push(msg);
+      results.push({ channel: "webhook", ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    sent: results.some((r) => r.ok),
+    channel: usedChannels.join("+") || "none",
+    results,
+    errors
+  };
+}
+
+
 export async function dispatchAlertNotification(alertItem, env = {}) {
   const channels = getAlertChannelStatus(env);
   if (!channels.telegram && !channels.webhook) {

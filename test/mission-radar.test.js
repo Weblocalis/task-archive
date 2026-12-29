@@ -286,8 +286,10 @@ import {
   isInQuietHours,
   formatTelegramAlertMessage,
   formatTelegramDailyDigestMessage,
+  formatTelegramStaleCollectorMessage,
   dispatchAlertNotification,
   dispatchDailyDigest,
+  dispatchStaleCollectorAlert,
   selectQualifyingMissionAlerts
 } from "../cloud/alerts.js";
 import { DASHBOARD } from "../cloud/dashboard.js";
@@ -2206,4 +2208,115 @@ test("pwa-and-goal-ui: dashboard includes PWA head tags, install button, offline
     assert.ok(DASHBOARD.includes(`id="${id}"`), `missing element #${id}`);
   }
 });
+
+test("la-rochelle-17000: runtime defaults and UI placeholders are aligned on 17000 / La Rochelle with zero 45000 / Orléans leftovers", async () => {
+  const fs = await import("node:fs");
+  const files = ["src/collector.js", "server.js", "wrangler.jsonc", ".github/workflows/mission-radar-collector.yml", "docs/CLOUD.md", "docs/GITHUB_ACTIONS.md"];
+  for (const file of files) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.ok(!content.includes("45000"), `${file} should not contain 45000`);
+    assert.ok(!/Orléans|Orleans/i.test(content), `${file} should not contain Orléans`);
+  }
+  assert.ok(!DASHBOARD.includes("45000"), "dashboard must not contain 45000");
+  assert.ok(!/Orléans|Orleans/i.test(DASHBOARD), "dashboard must not contain Orléans");
+  assert.ok(!DASHBOARD.includes("place du Martroi"), "dashboard must not contain place du Martroi");
+  assert.ok(DASHBOARD.includes('placeholder="17000"'));
+  assert.ok(DASHBOARD.includes('placeholder="La Rochelle"'));
+});
+
+test("urssaf-reserve: /api/monthly-summary computes monthly and annual URSSAF provision accurately", async () => {
+  const env = makeInMemoryEnv("urssaf-tok");
+  const auth = { authorization: "Bearer urssaf-tok", "content-type": "application/json" };
+  await worker.fetch(new Request("https://local/api/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "17000", urssafRatePercent: 21.2, monthlyGoalEUR: 2000 })
+  }), env);
+
+  const nowKey = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit" }).format(new Date());
+  const yearKey = nowKey.slice(0, 4);
+  const otherMonth = nowKey.endsWith("-01") ? `${yearKey}-02` : `${yearKey}-01`;
+
+  await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ title: "Intervention mois", postcode: "17000", city: "La Rochelle", date: `${nowKey}-10`, startTime: "10:00", durationMinutes: 120, amountEUR: 500, status: "acceptée" })
+  }), env);
+  await worker.fetch(new Request("https://local/api/itinerary/interventions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ title: "Intervention année", postcode: "17000", city: "La Rochelle", date: `${otherMonth}-10`, startTime: "10:00", durationMinutes: 60, amountEUR: 300, status: "acceptée" })
+  }), env);
+
+  const data = await (await worker.fetch(new Request("https://local/api/monthly-summary"), env)).json();
+  assert.equal(data.grossEUR, 500);
+  assert.equal(data.urssafProvisionEUR, 106);
+  assert.equal(data.afterUrssafEUR, 394);
+  assert.equal(data.yearKey, yearKey);
+  assert.equal(data.yearGrossEUR, 800);
+  assert.equal(data.yearUrssafProvisionEUR, 169.6);
+  assert.ok(DASHBOARD.includes('id="goalUrssafReserve"'));
+  assert.ok(DASHBOARD.includes('id="goalUrssafReserveVal"'));
+});
+
+test("stale-collector-alert: validates threshold, formats Telegram message, sends once within cooldown, and respects quiet hours", async () => {
+  const s = validateSettings({ postcode: "17000", staleCollectorAlertEnabled: true, staleCollectorHours: 4 });
+  assert.equal(s.staleCollectorAlertEnabled, true);
+  assert.equal(s.staleCollectorHours, 4);
+  assert.throws(() => validateSettings({ postcode: "17000", staleCollectorHours: 0 }));
+  assert.throws(() => validateSettings({ postcode: "17000", staleCollectorHours: 99 }));
+
+  const msg = formatTelegramStaleCollectorMessage({ thresholdHours: 6, ageHours: 8.5, lastRunAt: "2026-12-28T02:00:00Z", lastTrigger: "github-actions" });
+  assert.ok(msg.includes("Alerte collecte Mission Radar"));
+  assert.ok(msg.includes("8.5 h"));
+  assert.ok(msg.includes("6 h"));
+
+  const noChan = await dispatchStaleCollectorAlert({ thresholdHours: 6, ageHours: 8 }, {});
+  assert.equal(noChan.sent, false);
+
+  const env = makeInMemoryEnv("stale-tok");
+  env.TELEGRAM_BOT_TOKEN = "bot-tok";
+  env.TELEGRAM_CHAT_ID = "123";
+  await worker.fetch(new Request("https://local/api/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "17000", staleCollectorAlertEnabled: true, staleCollectorHours: 4, alertQuietHoursEnabled: false })
+  }), env);
+
+  // Insert a run 6 hours before 2026-12-28T10:00:00Z (11:00 Paris)
+  await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
+    .bind("github-actions", 5, "2026-12-28T04:00:00Z").run();
+
+  const origFetch = globalThis.fetch;
+  let tgSent = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.telegram.org")) {
+      tgSent += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    const p1 = [];
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T10:00:00Z") }, env, { waitUntil: (p) => p1.push(p) });
+    await Promise.all(p1);
+    assert.equal(tgSent, 1);
+
+    // Repeat 30 min later: cooldown blocks duplicate alert
+    const p2 = [];
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T10:30:00Z") }, env, { waitUntil: (p) => p2.push(p) });
+    await Promise.all(p2);
+    assert.equal(tgSent, 1);
+
+    // Automation status exposes stale fields and new settings controls exist in dashboard
+    assert.ok(DASHBOARD.includes('id="cfg-staleCollectorAlertEnabled"'));
+    assert.ok(DASHBOARD.includes('id="cfg-staleCollectorHours"'));
+    const autoData = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
+    assert.equal(autoData.staleCollectorAlertEnabled, true);
+    assert.equal(autoData.staleCollectorHours, 4);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

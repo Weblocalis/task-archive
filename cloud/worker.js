@@ -20,7 +20,8 @@ import {
   isInQuietHours,
   selectQualifyingMissionAlerts,
   dispatchAlertNotification,
-  dispatchDailyDigest
+  dispatchDailyDigest,
+  dispatchStaleCollectorAlert
 } from "./alerts.js";
 
 const ALLOWED_TRACKING_STATUSES = ["nouvelle", "a_suivre", "en_attente", "ignoree"];
@@ -172,7 +173,9 @@ const SETTINGS_DEFAULTS = {
   alertQuietEnd: "07:00",
   alertDailyDigestEnabled: false,
   alertDailyDigestTime: "07:30",
-  monthlyGoalEUR: 2500
+  monthlyGoalEUR: 2500,
+  staleCollectorAlertEnabled: true,
+  staleCollectorHours: 6
 };
 async function getSettings(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS mission_radar_settings (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
@@ -216,6 +219,14 @@ export function validateSettings(input) {
     throw new Error("Objectif mensuel invalide (0 à 100 000 €).");
   }
   settings.monthlyGoalEUR = Math.round(rawGoal * 100) / 100;
+  settings.staleCollectorAlertEnabled = parseOptionalBool(input.staleCollectorAlertEnabled, SETTINGS_DEFAULTS.staleCollectorAlertEnabled);
+  const rawStaleHours = input.staleCollectorHours === undefined || input.staleCollectorHours === null || input.staleCollectorHours === ""
+    ? SETTINGS_DEFAULTS.staleCollectorHours
+    : Number(input.staleCollectorHours);
+  if (!Number.isFinite(rawStaleHours) || rawStaleHours < 1 || rawStaleHours > 72) {
+    throw new Error("Seuil d'alerte collecte invalide (1 à 72 h).");
+  }
+  settings.staleCollectorHours = Math.round(rawStaleHours);
   settings.alertsEnabled = parseOptionalBool(input.alertsEnabled, SETTINGS_DEFAULTS.alertsEnabled);
   settings.alertIncludeRisk = parseOptionalBool(input.alertIncludeRisk, SETTINGS_DEFAULTS.alertIncludeRisk);
   settings.alertQuietHoursEnabled = parseOptionalBool(input.alertQuietHoursEnabled, SETTINGS_DEFAULTS.alertQuietHoursEnabled);
@@ -623,8 +634,18 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
     if (stepKey) prevKey = stepKey;
   }
 
+  const yearKey = monthKey.slice(0, 4);
+  let yearGrossEUR = 0;
+  for (const step of interventions) {
+    if (step.status === "acceptée" && String(step.date || "").slice(0, 4) === yearKey) {
+      yearGrossEUR += Number(step.amountEUR) || 0;
+    }
+  }
+
   const urssafRate = Number(settings.urssafRatePercent) || 0;
   const urssafEUR = grossEUR * (urssafRate / 100);
+  const afterUrssafEUR = grossEUR - urssafEUR;
+  const yearUrssafProvisionEUR = yearGrossEUR * (urssafRate / 100);
   const netEUR = grossEUR - urssafEUR - travelCostEUR;
   const goalEUR = Number(settings.monthlyGoalEUR) || 0;
   const progressPercent = goalEUR > 0 ? Math.min(999, Math.round((Math.max(0, netEUR) / goalEUR) * 1000) / 10) : 0;
@@ -634,6 +655,7 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
   return {
     monthKey,
     monthLabel,
+    yearKey,
     interventionCount: acceptedInMonth.length,
     totalHours,
     grossEUR: Math.round(grossEUR * 100) / 100,
@@ -642,6 +664,10 @@ async function buildMonthlySummaryPayload(env, nowDate = new Date()) {
     travelLegsExpected: acceptedInMonth.length,
     urssafRatePercent: urssafRate,
     urssafEUR: Math.round(urssafEUR * 100) / 100,
+    urssafProvisionEUR: Math.round(urssafEUR * 100) / 100,
+    afterUrssafEUR: Math.round(afterUrssafEUR * 100) / 100,
+    yearGrossEUR: Math.round(yearGrossEUR * 100) / 100,
+    yearUrssafProvisionEUR: Math.round(yearUrssafProvisionEUR * 100) / 100,
     netEUR: Math.round(netEUR * 100) / 100,
     goalEUR: Math.round(goalEUR * 100) / 100,
     progressPercent,
@@ -659,7 +685,9 @@ async function buildAutomationStatusPayload(env) {
   const totalRuns = Number(countRow && countRow.count ? countRow.count : recentRuns.length);
   const failedRunsCount = recentRuns.filter((r) => /not-configured|fail|error/i.test(String(r.trigger || ""))).length;
   const lastRun = recentRuns[0] || null;
+  const lastValidRun = recentRuns.find((r) => !/not-configured|fail|error/i.test(String(r.trigger || ""))) || null;
   let lastDigest = null;
+  let lastStaleAlert = null;
   try {
     await ensureAlertsSchema(env);
     const digestRow = await env.DB.prepare(
@@ -668,12 +696,25 @@ async function buildAutomationStatusPayload(env) {
     if (digestRow) {
       lastDigest = { status: digestRow.status || "unknown", createdAt: digestRow.created_at || null };
     }
+    const staleRow = await env.DB.prepare(
+      "SELECT status, created_at FROM mission_alerts WHERE task_id = 'stale-collector-latest' LIMIT 1"
+    ).first();
+    if (staleRow) {
+      lastStaleAlert = { status: staleRow.status || "unknown", createdAt: staleRow.created_at || null };
+    }
   } catch {
     lastDigest = null;
+    lastStaleAlert = null;
   }
   const ageMinutes = lastRun && lastRun.created_at
     ? Math.max(0, Math.round((Date.now() - new Date(lastRun.created_at).getTime()) / 60000))
     : null;
+  const validAgeMinutes = lastValidRun && lastValidRun.created_at
+    ? Math.max(0, Math.round((Date.now() - new Date(lastValidRun.created_at).getTime()) / 60000))
+    : null;
+  const validAgeHours = validAgeMinutes !== null ? Math.round((validAgeMinutes / 60) * 10) / 10 : null;
+  const staleHoursThreshold = Number(settings.staleCollectorHours) || 6;
+  const isStale = validAgeMinutes !== null && validAgeMinutes >= staleHoursThreshold * 60;
   let status = "ok";
   let statusLabel = "Collectes actives";
   if (!lastRun) {
@@ -682,9 +723,9 @@ async function buildAutomationStatusPayload(env) {
   } else if (/not-configured|fail|error/i.test(String(lastRun.trigger || ""))) {
     status = "warning";
     statusLabel = "Attention : dernière collecte en erreur";
-  } else if (ageMinutes !== null && ageMinutes > 24 * 60) {
+  } else if (isStale) {
     status = "warning";
-    statusLabel = "Dernière collecte ancienne (> 24 h)";
+    statusLabel = `Collecte arrêtée (> ${staleHoursThreshold} h)`;
   }
   return {
     status,
@@ -695,6 +736,12 @@ async function buildAutomationStatusPayload(env) {
     channelsConfigured,
     digestEnabled: Boolean(settings.alertDailyDigestEnabled),
     digestTime: settings.alertDailyDigestTime || "07:30",
+    staleCollectorAlertEnabled: settings.staleCollectorAlertEnabled !== false,
+    staleCollectorHours: staleHoursThreshold,
+    isStale,
+    validAgeHours,
+    lastValidRun,
+    lastStaleAlert,
     lastDigest,
     lastRun,
     ageMinutes,
@@ -1327,6 +1374,66 @@ export default {
       }
     } catch (err) {
       console.warn("[Scheduled] Digest check failed:", (err && err.message) || err);
+    }
+
+    // Optional stale-collector alert (respects quiet hours & cooldown)
+    try {
+      const settings = await getSettings(env);
+      const channels = getAlertChannelStatus(env);
+      const staleEnabled = settings.staleCollectorAlertEnabled !== false;
+      const thresholdHours = Math.max(1, Number(settings.staleCollectorHours) || 6);
+      if (staleEnabled && (channels.telegram || channels.webhook) && !isInQuietHours(nowDate, settings)) {
+        const { results: latestRows = [] } = await env.DB.prepare(
+          "SELECT trigger, mission_count, created_at FROM collection_runs ORDER BY created_at DESC LIMIT 20"
+        ).all();
+        const lastValid = latestRows.find((r) => !/not-configured|fail|error/i.test(String(r.trigger || ""))) || null;
+        if (lastValid && lastValid.created_at) {
+          const ageMs = nowDate.getTime() - new Date(lastValid.created_at).getTime();
+          const thresholdMs = thresholdHours * 60 * 60 * 1000;
+          if (ageMs >= thresholdMs) {
+            await ensureAlertsSchema(env);
+            const prevAlert = await env.DB.prepare(
+              "SELECT created_at, status FROM mission_alerts WHERE task_id = 'stale-collector-latest' LIMIT 1"
+            ).first();
+            const prevMs = prevAlert && prevAlert.created_at ? new Date(prevAlert.created_at).getTime() : 0;
+            const cooldownOk = !prevAlert || (nowDate.getTime() - prevMs >= thresholdMs);
+            if (cooldownOk) {
+              const ageHours = Math.round((ageMs / 3600000) * 10) / 10;
+              ctx.waitUntil((async () => {
+                try {
+                  const res = await dispatchStaleCollectorAlert({
+                    thresholdHours,
+                    ageHours,
+                    lastRunAt: lastValid.created_at,
+                    lastTrigger: lastValid.trigger || ""
+                  }, env);
+                  await env.DB.prepare(
+                    "INSERT INTO mission_alerts (task_id, title, postcode, verdict, marginal_hourly_eur, net_eur, delta_distance_km, channel, status, error_message, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+                    "ON CONFLICT(task_id) DO UPDATE SET verdict=excluded.verdict, channel=excluded.channel, status=excluded.status, error_message=excluded.error_message, created_at=excluded.created_at"
+                  ).bind(
+                    "stale-collector-latest",
+                    `Collecte arrêtée (> ${thresholdHours} h)`,
+                    "",
+                    `Aucune collecte depuis ${ageHours} h`,
+                    null,
+                    null,
+                    null,
+                    res.channel || "none",
+                    res.sent ? "sent" : "failed",
+                    res.errors && res.errors.length ? res.errors.join(" | ").slice(0, 240) : null,
+                    nowDate.toISOString()
+                  ).run();
+                } catch (staleErr) {
+                  console.warn("[StaleAlert] Failed:", (staleErr && staleErr.message) || staleErr);
+                }
+              })());
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[Scheduled] Stale check failed:", (err && err.message) || err);
     }
 
     const slots = (env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00").split(",").map((s) => s.trim());

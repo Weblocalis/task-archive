@@ -20,7 +20,7 @@ Dans le dépôt `Weblocalis/task-archive` : **Settings → Secrets and variables
 | `INGEST_URL` | `https://task-archive.weblocalis.workers.dev/api/ingest` | Endpoint d'ingestion du Worker Cloudflare. |
 | `PORTAL_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/board` | Page du tableau des missions. |
 | `PORTAL_WELCOME_URL` | `https://taskrabbitlimited.outsystemsenterprise.com/TaskPortal/welcome` | Page d'accueil / connexion du portail. |
-| `HOME_POSTCODE` | `45000` | Code postal de départ pour le rapport local JSON. |
+| `HOME_POSTCODE` | `17000` | Code postal de départ pour le rapport local JSON. |
 | `COLLECTION_SLOTS` | `08:00,...,12:00` (15 min) + `13:00,...,18:00` (1 h) | 23 créneaux horaires Europe/Paris (à supprimer ou mettre à jour si déjà définie). |
 | `SAVE_BOARD_MHT` | `true` | Capture le `.mht` de la page du tableau des missions. |
 | `SAVE_TASK_MHT` | `true` | Capture aussi le `.mht` de chaque fiche mission. |
