@@ -18,6 +18,7 @@ import {
   ensureAlertsSchema,
   getAlertChannelStatus,
   isInQuietHours,
+  evaluateCollectionStaleness,
   selectQualifyingMissionAlerts,
   dispatchAlertNotification,
   dispatchDailyDigest,
@@ -709,14 +710,18 @@ async function buildAutomationStatusPayload(env) {
   const ageMinutes = lastRun && lastRun.created_at
     ? Math.max(0, Math.round((Date.now() - new Date(lastRun.created_at).getTime()) / 60000))
     : null;
-  const validAgeMinutes = lastValidRun && lastValidRun.created_at
-    ? Math.max(0, Math.round((Date.now() - new Date(lastValidRun.created_at).getTime()) / 60000))
-    : null;
-  const validAgeHours = validAgeMinutes !== null ? Math.round((validAgeMinutes / 60) * 10) / 10 : null;
   const staleHoursThreshold = Number(settings.staleCollectorHours) || 6;
-  const isStale = validAgeMinutes !== null && validAgeMinutes >= staleHoursThreshold * 60;
+  const staleness = evaluateCollectionStaleness({
+    lastRunAt: lastValidRun && lastValidRun.created_at ? lastValidRun.created_at : null,
+    nowDate: new Date(),
+    slotsString: env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00",
+    thresholdHours: staleHoursThreshold
+  });
+  const validAgeHours = staleness.wallAgeHours;
+  const activeElapsedHours = staleness.activeElapsedHours;
+  const isStale = staleness.isStale;
   let status = "ok";
-  let statusLabel = "Collectes actives";
+  let statusLabel = staleness.inActiveWindow ? "Collectes actives" : "Pause nocturne (08:00–18:30)";
   if (!lastRun) {
     status = "pending";
     statusLabel = "Aucune collecte enregistrée";
@@ -725,7 +730,7 @@ async function buildAutomationStatusPayload(env) {
     statusLabel = "Attention : dernière collecte en erreur";
   } else if (isStale) {
     status = "warning";
-    statusLabel = `Collecte arrêtée (> ${staleHoursThreshold} h)`;
+    statusLabel = `Collecte arrêtée (> ${staleHoursThreshold} h actives)`;
   }
   return {
     status,
@@ -738,6 +743,8 @@ async function buildAutomationStatusPayload(env) {
     digestTime: settings.alertDailyDigestTime || "07:30",
     staleCollectorAlertEnabled: settings.staleCollectorAlertEnabled !== false,
     staleCollectorHours: staleHoursThreshold,
+    inActiveWindow: staleness.inActiveWindow,
+    activeElapsedHours,
     isStale,
     validAgeHours,
     lastValidRun,
@@ -1388,9 +1395,14 @@ export default {
         ).all();
         const lastValid = latestRows.find((r) => !/not-configured|fail|error/i.test(String(r.trigger || ""))) || null;
         if (lastValid && lastValid.created_at) {
-          const ageMs = nowDate.getTime() - new Date(lastValid.created_at).getTime();
-          const thresholdMs = thresholdHours * 60 * 60 * 1000;
-          if (ageMs >= thresholdMs) {
+          const staleness = evaluateCollectionStaleness({
+            lastRunAt: lastValid.created_at,
+            nowDate,
+            slotsString: env.COLLECTION_SLOTS || "08:00,08:15,08:30,08:45,09:00,09:15,09:30,09:45,10:00,10:15,10:30,10:45,11:00,11:15,11:30,11:45,12:00,13:00,14:00,15:00,16:00,17:00,18:00",
+            thresholdHours
+          });
+          if (staleness.shouldAlert) {
+            const thresholdMs = thresholdHours * 60 * 60 * 1000;
             await ensureAlertsSchema(env);
             const prevAlert = await env.DB.prepare(
               "SELECT created_at, status FROM mission_alerts WHERE task_id = 'stale-collector-latest' LIMIT 1"
@@ -1398,12 +1410,13 @@ export default {
             const prevMs = prevAlert && prevAlert.created_at ? new Date(prevAlert.created_at).getTime() : 0;
             const cooldownOk = !prevAlert || (nowDate.getTime() - prevMs >= thresholdMs);
             if (cooldownOk) {
-              const ageHours = Math.round((ageMs / 3600000) * 10) / 10;
+              const ageHours = staleness.activeElapsedHours;
               ctx.waitUntil((async () => {
                 try {
                   const res = await dispatchStaleCollectorAlert({
                     thresholdHours,
                     ageHours,
+                    activeElapsedHours: ageHours,
                     lastRunAt: lastValid.created_at,
                     lastTrigger: lastValid.trigger || ""
                   }, env);
@@ -1413,9 +1426,9 @@ export default {
                     "ON CONFLICT(task_id) DO UPDATE SET verdict=excluded.verdict, channel=excluded.channel, status=excluded.status, error_message=excluded.error_message, created_at=excluded.created_at"
                   ).bind(
                     "stale-collector-latest",
-                    `Collecte arrêtée (> ${thresholdHours} h)`,
+                    `Collecte arrêtée (> ${thresholdHours} h actives)`,
                     "",
-                    `Aucune collecte depuis ${ageHours} h`,
+                    `Aucune collecte depuis ${ageHours} h actives`,
                     null,
                     null,
                     null,

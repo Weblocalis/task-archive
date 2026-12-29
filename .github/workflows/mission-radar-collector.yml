@@ -49,6 +49,13 @@ jobs:
           PARIS_SLOT="$(printf '%s:%02d' "$PARIS_HOUR" "$BUCKET_MIN")"
           SLOTS="$(printf '%s' "$COLLECTION_SLOTS" | tr -d '[:space:]')"
           MATCH="$(echo ",$SLOTS," | grep -q ",${PARIS_SLOT}," && echo "true" || echo "false")"
+          if [ "$MATCH" != "true" ] && [ $((10#$PARIS_HOUR)) -ge 13 ]; then
+            HAS_SUBSLOTS="$(echo ",$SLOTS," | grep -qE ",${PARIS_HOUR}:(15|30|45)," && echo "true" || echo "false")"
+            if [ "$HAS_SUBSLOTS" != "true" ] && echo ",$SLOTS," | grep -q ",${PARIS_HOUR}:00,"; then
+              PARIS_SLOT="${PARIS_HOUR}:00"
+              MATCH="true"
+            fi
+          fi
           echo "run=$MATCH" >> "$GITHUB_OUTPUT"
           echo "paris_time=$PARIS_TIME" >> "$GITHUB_OUTPUT"
           echo "paris_slot=$PARIS_SLOT" >> "$GITHUB_OUTPUT"

@@ -290,7 +290,8 @@ import {
   dispatchAlertNotification,
   dispatchDailyDigest,
   dispatchStaleCollectorAlert,
-  selectQualifyingMissionAlerts
+  selectQualifyingMissionAlerts,
+  evaluateCollectionStaleness
 } from "../cloud/alerts.js";
 import { DASHBOARD } from "../cloud/dashboard.js";
 
@@ -2259,20 +2260,55 @@ test("urssaf-reserve: /api/monthly-summary computes monthly and annual URSSAF pr
   assert.ok(DASHBOARD.includes('id="goalUrssafReserveVal"'));
 });
 
-test("stale-collector-alert: validates threshold, formats Telegram message, sends once within cooldown, and respects quiet hours", async () => {
+test("stale-collector-alert: counts only active Paris collection hours (08:00-18:30), skips overnight false alerts, and respects cooldown", async () => {
   const s = validateSettings({ postcode: "17000", staleCollectorAlertEnabled: true, staleCollectorHours: 4 });
   assert.equal(s.staleCollectorAlertEnabled, true);
   assert.equal(s.staleCollectorHours, 4);
   assert.throws(() => validateSettings({ postcode: "17000", staleCollectorHours: 0 }));
   assert.throws(() => validateSettings({ postcode: "17000", staleCollectorHours: 99 }));
 
-  const msg = formatTelegramStaleCollectorMessage({ thresholdHours: 6, ageHours: 8.5, lastRunAt: "2026-12-28T02:00:00Z", lastTrigger: "github-actions" });
+  const msg = formatTelegramStaleCollectorMessage({ thresholdHours: 6, activeElapsedHours: 8.5, ageHours: 8.5, lastRunAt: "2026-12-28T07:00:00Z", lastTrigger: "github-actions" });
   assert.ok(msg.includes("Alerte collecte Mission Radar"));
   assert.ok(msg.includes("8.5 h"));
   assert.ok(msg.includes("6 h"));
+  assert.ok(msg.includes("créneaux actifs"));
 
   const noChan = await dispatchStaleCollectorAlert({ thresholdHours: 6, ageHours: 8 }, {});
   assert.equal(noChan.sent, false);
+
+  // Exact production scenario: last run 2026-12-28T15:11:10.671Z (16:11 Paris), checked overnight at 03:18 Paris (+11.1h wall time)
+  const nightEval = evaluateCollectionStaleness({
+    lastRunAt: "2026-12-28T15:11:10.671Z",
+    nowDate: new Date("2026-12-29T02:18:00Z"),
+    thresholdHours: 6
+  });
+  assert.equal(nightEval.inActiveWindow, false);
+  assert.equal(nightEval.wallAgeHours, 11.1);
+  assert.equal(nightEval.activeElapsedHours, 2.3);
+  assert.equal(nightEval.isStale, false);
+  assert.equal(nightEval.shouldAlert, false);
+
+  // Next morning at 08:30 Paris: 2.3h (previous afternoon 16:11->18:30) + 0.5h (08:00->08:30) = 2.8h active < 6h
+  const morningEval = evaluateCollectionStaleness({
+    lastRunAt: "2026-12-28T15:11:10.671Z",
+    nowDate: new Date("2026-12-29T07:30:00Z"),
+    thresholdHours: 6
+  });
+  assert.equal(morningEval.inActiveWindow, true);
+  assert.equal(morningEval.activeElapsedHours, 2.8);
+  assert.equal(morningEval.isStale, false);
+  assert.equal(morningEval.shouldAlert, false);
+
+  // Midday at 12:00 Paris without recovery: 2.3h + 4.0h = 6.3h active >= 6h -> alerts inside active window
+  const middayEval = evaluateCollectionStaleness({
+    lastRunAt: "2026-12-28T15:11:10.671Z",
+    nowDate: new Date("2026-12-29T11:00:00Z"),
+    thresholdHours: 6
+  });
+  assert.equal(middayEval.inActiveWindow, true);
+  assert.equal(middayEval.activeElapsedHours, 6.3);
+  assert.equal(middayEval.isStale, true);
+  assert.equal(middayEval.shouldAlert, true);
 
   const env = makeInMemoryEnv("stale-tok");
   env.TELEGRAM_BOT_TOKEN = "bot-tok";
@@ -2283,9 +2319,9 @@ test("stale-collector-alert: validates threshold, formats Telegram message, send
     body: JSON.stringify({ postcode: "17000", staleCollectorAlertEnabled: true, staleCollectorHours: 4, alertQuietHoursEnabled: false })
   }), env);
 
-  // Insert a run 6 hours before 2026-12-28T10:00:00Z (11:00 Paris)
+  // Run at 16:11 Paris (2026-12-28T15:11:10.671Z) -> overnight check at 03:18 Paris (2026-12-29T02:18:00Z) MUST NOT send Telegram
   await env.DB.prepare("INSERT INTO collection_runs (trigger, mission_count, created_at) VALUES (?, ?, ?)")
-    .bind("github-actions", 5, "2026-12-28T04:00:00Z").run();
+    .bind("github-actions-cron", 3, "2026-12-28T15:11:10.671Z").run();
 
   const origFetch = globalThis.fetch;
   let tgSent = 0;
@@ -2297,26 +2333,40 @@ test("stale-collector-alert: validates threshold, formats Telegram message, send
     return new Response("{}", { status: 200 });
   };
   try {
+    const pNight = [];
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-29T02:18:00Z") }, env, { waitUntil: (p) => pNight.push(p) });
+    await Promise.all(pNight);
+    assert.equal(tgSent, 0);
+
+    // Next day at 10:30 Paris (2026-12-29T09:30:00Z): 2.3h + 2.5h = 4.8h active >= 4h -> sends 1 alert
     const p1 = [];
-    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T10:00:00Z") }, env, { waitUntil: (p) => p1.push(p) });
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-29T09:30:00Z") }, env, { waitUntil: (p) => p1.push(p) });
     await Promise.all(p1);
     assert.equal(tgSent, 1);
 
     // Repeat 30 min later: cooldown blocks duplicate alert
     const p2 = [];
-    await worker.scheduled({ scheduledTime: Date.parse("2026-12-28T10:30:00Z") }, env, { waitUntil: (p) => p2.push(p) });
+    await worker.scheduled({ scheduledTime: Date.parse("2026-12-29T10:00:00Z") }, env, { waitUntil: (p) => p2.push(p) });
     await Promise.all(p2);
     assert.equal(tgSent, 1);
 
-    // Automation status exposes stale fields and new settings controls exist in dashboard
+    // Automation status exposes stale & active window fields and new settings controls exist in dashboard
     assert.ok(DASHBOARD.includes('id="cfg-staleCollectorAlertEnabled"'));
     assert.ok(DASHBOARD.includes('id="cfg-staleCollectorHours"'));
     const autoData = await (await worker.fetch(new Request("https://local/api/automation/status"), env)).json();
     assert.equal(autoData.staleCollectorAlertEnabled, true);
     assert.equal(autoData.staleCollectorHours, 4);
+    assert.equal(typeof autoData.inActiveWindow, "boolean");
+    assert.ok(autoData.status === "ok" || autoData.status === "warning");
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("github-actions workflow: tolerates delayed afternoon slots without missing 17:00 or 18:00", () => {
+  const wf = fs.readFileSync(path.resolve(".github/workflows/mission-radar-collector.yml"), "utf8");
+  assert.ok(wf.includes("$((10#$PARIS_HOUR)) -ge 13"));
+  assert.ok(wf.includes("HAS_SUBSLOTS"));
 });
 
 

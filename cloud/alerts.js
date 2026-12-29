@@ -42,6 +42,122 @@ export function isInQuietHours(dateInput, settings = {}) {
   return nowMin >= startMin || nowMin < endMin;
 }
 
+function getParisDayAndMinutes(dateInput) {
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+  if (!Number.isFinite(dt.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Paris",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(dt);
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const year = Number(byType.year);
+  const month = Number(byType.month);
+  const day = Number(byType.day);
+  const hour = Number(byType.hour);
+  const minute = Number(byType.minute);
+  if (![year, month, day, hour, minute].every(Number.isFinite)) return null;
+  return {
+    dayEpoch: Date.UTC(year, month - 1, day),
+    minutes: hour * 60 + minute
+  };
+}
+
+export function getCollectionWindowBounds(slotsString = "") {
+  const parsed = String(slotsString || "")
+    .split(",")
+    .map((s) => parseTimeToMinutes(s.trim()))
+    .filter((m) => m !== null)
+    .sort((a, b) => a - b);
+  if (!parsed.length) {
+    return { startMin: 8 * 60, endMin: 18 * 60 + 30 };
+  }
+  return {
+    startMin: parsed[0],
+    endMin: Math.min(24 * 60, parsed[parsed.length - 1] + 30)
+  };
+}
+
+export function evaluateCollectionStaleness({
+  lastRunAt,
+  nowDate = new Date(),
+  slotsString = "",
+  thresholdHours = 6
+} = {}) {
+  const now = nowDate instanceof Date ? nowDate : new Date(nowDate);
+  const threshold = Math.max(1, Number(thresholdHours) || 6);
+  const { startMin, endMin } = getCollectionWindowBounds(slotsString);
+  const nowInfo = getParisDayAndMinutes(now);
+  const inActiveWindow = Boolean(
+    nowInfo && nowInfo.minutes >= startMin && nowInfo.minutes < endMin
+  );
+  if (!lastRunAt || !nowInfo) {
+    return {
+      inActiveWindow,
+      windowStartMin: startMin,
+      windowEndMin: endMin,
+      activeElapsedHours: null,
+      wallAgeHours: null,
+      isStale: false,
+      shouldAlert: false
+    };
+  }
+  const lastDt = new Date(lastRunAt);
+  const lastInfo = getParisDayAndMinutes(lastDt);
+  if (!lastInfo || !Number.isFinite(lastDt.getTime())) {
+    return {
+      inActiveWindow,
+      windowStartMin: startMin,
+      windowEndMin: endMin,
+      activeElapsedHours: null,
+      wallAgeHours: null,
+      isStale: false,
+      shouldAlert: false
+    };
+  }
+
+  const wallAgeHours = Math.max(0, Math.round(((now.getTime() - lastDt.getTime()) / 3600000) * 10) / 10);
+  if (now.getTime() <= lastDt.getTime()) {
+    return {
+      inActiveWindow,
+      windowStartMin: startMin,
+      windowEndMin: endMin,
+      activeElapsedHours: 0,
+      wallAgeHours: 0,
+      isStale: false,
+      shouldAlert: false
+    };
+  }
+
+  const dayDiff = Math.round((nowInfo.dayEpoch - lastInfo.dayEpoch) / 86400000);
+  let activeMinutes = 0;
+  if (dayDiff <= 0) {
+    activeMinutes = Math.max(0, Math.min(nowInfo.minutes, endMin) - Math.max(lastInfo.minutes, startMin));
+  } else {
+    const firstDayRem = Math.max(0, endMin - Math.max(lastInfo.minutes, startMin));
+    const fullMiddleDays = Math.max(0, dayDiff - 1) * Math.max(0, endMin - startMin);
+    const lastDayElapsed = Math.max(0, Math.min(nowInfo.minutes, endMin) - startMin);
+    activeMinutes = firstDayRem + fullMiddleDays + lastDayElapsed;
+  }
+
+  const activeElapsedHours = Math.round((activeMinutes / 60) * 10) / 10;
+  const isStale = activeMinutes >= threshold * 60;
+  const shouldAlert = inActiveWindow && isStale;
+  return {
+    inActiveWindow,
+    windowStartMin: startMin,
+    windowEndMin: endMin,
+    activeElapsedHours,
+    wallAgeHours,
+    isStale,
+    shouldAlert
+  };
+}
+
 export async function ensureAlertsSchema(env) {
   if (!env || !env.DB) return;
   await env.DB.prepare(
@@ -297,11 +413,12 @@ export async function dispatchDailyDigest(digest, env = {}) {
 
 export function formatTelegramStaleCollectorMessage(info = {}) {
   const threshold = Number(info.thresholdHours) || 6;
-  const ageLabel = Number.isFinite(info.ageHours) ? `${info.ageHours} h` : "inconnue";
+  const activeVal = Number.isFinite(info.activeElapsedHours) ? info.activeElapsedHours : info.ageHours;
+  const ageLabel = Number.isFinite(activeVal) ? `${activeVal} h` : "inconnue";
   const lastRunText = info.lastRunAt ? escapeHtml(String(info.lastRunAt)) : "aucune collecte enregistrée";
   const lines = [
     "⚠️ <b>Alerte collecte Mission Radar</b>",
-    `Aucune nouvelle collecte réussie depuis <b>${escapeHtml(ageLabel)}</b> (seuil : ${escapeHtml(threshold)} h).`,
+    `Aucune nouvelle collecte réussie depuis <b>${escapeHtml(ageLabel)}</b> sur les créneaux actifs (seuil : ${escapeHtml(threshold)} h).`,
     `Dernière collecte : ${lastRunText}`
   ];
   if (info.lastTrigger) {
